@@ -5,7 +5,48 @@ use spirv_std::Sampler;
 #[allow(unused_imports)]
 use spirv_std::num_traits::Float;
 
+use crate::reservoir::{LightSample, Reservoir, ReservoirBuilder, TargetEvaluation, TargetEvaluator};
 use crate::{Hit, RenderParams, RendererMode, SvodagView, brdf, rng, trace};
+
+#[derive(Clone, Copy)]
+pub struct ShadingPoint {
+    normal: Vec3,
+    view: Vec3,
+    albedo: Vec3,
+    metallic: f32,
+    roughness: f32,
+}
+
+impl ShadingPoint {
+    pub fn new(normal: Vec3, view: Vec3, albedo: Vec3, metallic: f32, roughness: f32) -> Self {
+        Self { normal, view, albedo, metallic, roughness }
+    }
+
+    pub fn evaluate_environment(&self, direction: Vec3, incoming: Vec3) -> TargetEvaluation {
+        let cosine = self.normal.dot(direction).max(0.0);
+        if cosine <= 0.0 {
+            return TargetEvaluation::ZERO;
+        }
+        let f = brdf::brdf(
+            self.albedo,
+            self.metallic,
+            self.roughness,
+            self.normal,
+            self.view,
+            direction,
+        );
+        TargetEvaluation { contribution: incoming * f * cosine }
+    }
+}
+
+impl TargetEvaluator for ShadingPoint {
+    fn evaluate(&self, sample: LightSample, incoming: Vec3) -> TargetEvaluation {
+        match sample {
+            LightSample::Environment(direction) => self.evaluate_environment(direction, incoming),
+            LightSample::None => TargetEvaluation::ZERO,
+        }
+    }
+}
 
 /// Cosine-weighted hemisphere sampling, with density cos(theta)/pi.
 fn sample_hemisphere(normal: Vec3, u: Vec2) -> (Vec3, f32) {
@@ -42,10 +83,13 @@ pub fn shade(
     svodag: SvodagView,
     environment: &Image2d,
     sampler: &Sampler,
+    reservoir: &mut Reservoir,
 ) -> Vec3 {
+    *reservoir = Reservoir::EMPTY;
     match constants.renderer {
         RendererMode::Reference => reference(hit, view, pixel, constants, svodag, environment, sampler),
         RendererMode::Albedo => vec3(constants.albedo_r, constants.albedo_g, constants.albedo_b),
+        RendererMode::RestirDI => restir_di(hit, view, pixel, constants, svodag, environment, sampler, reservoir),
     }
 }
 
@@ -92,9 +136,92 @@ fn reference(
     radiance / samples as f32
 }
 
+fn restir_di(
+    hit: Hit,
+    view: Vec3,
+    pixel: UVec2,
+    constants: &RenderParams,
+    svodag: SvodagView,
+    environment: &Image2d,
+    sampler: &Sampler,
+    reservoir: &mut Reservoir,
+) -> Vec3 {
+    let albedo = vec3(constants.albedo_r, constants.albedo_g, constants.albedo_b);
+    let target = ShadingPoint::new(
+        hit.normal, view, albedo, constants.metallic, constants.roughness,
+    );
+    let epsilon = (-(constants.max_depth.min(23) as f32)).exp2() * 0.001;
+    let samples = constants.samples_per_pixel.max(1);
+    let mut reservoir_builder = ReservoirBuilder::new();
+    for sample_index in 0..samples {
+        let u = rng::sample_2d(pixel, constants.seed, rng::merge_counter(rng::RngStream::SamplePicking, sample_index));
+        let (light, pdf) = sample_hemisphere(hit.normal, u);
+
+        let coin = rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::SampleMerging, sample_index));
+        let sample = LightSample::Environment(light);
+        let incoming = environment_radiance(environment, sampler, light);
+        reservoir_builder.update(sample, target.evaluate(sample, incoming).candidate_weight(pdf), coin);
+    }
+
+    let incoming = match reservoir_builder.sample {
+        LightSample::Environment(light) => environment_radiance(environment, sampler, light),
+        LightSample::None => Vec3::ZERO,
+    };
+    let (finalized, selected) = reservoir_builder.finalize(&target, incoming);
+    *reservoir = finalized;
+    let visible = match finalized.sample() {
+        LightSample::Environment(light) => {
+            !trace(
+                hit.position + hit.normal * epsilon,
+                light,
+                constants.max_depth,
+                svodag,
+                constants.root_index,
+            )
+            .found
+        }
+        LightSample::None => false
+    };
+
+    if visible {
+        finalized.w * selected.contribution
+    } else {
+        Vec3::ZERO
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shading_point_target_is_unoccluded_rgb_in_solid_angle() {
+        let albedo = Vec3::new(0.8, 0.3, 0.1);
+        let point = ShadingPoint::new(Vec3::Y, Vec3::Y, albedo, 0.2, 0.6);
+        let direction = Vec3::new(0.6, 0.8, 0.0);
+        let incoming = Vec3::new(2.0, 3.0, 5.0);
+        let evaluation = point.evaluate_environment(direction, incoming);
+        let expected = incoming
+            * brdf::brdf(albedo, 0.2, 0.6, Vec3::Y, Vec3::Y, direction)
+            * 0.8;
+        assert!((evaluation.contribution - expected).abs().max_element() < 1.0e-6);
+        assert!((evaluation.p_hat() - expected.element_sum()).abs() < 1.0e-6);
+        assert!((evaluation.candidate_weight(0.25) - expected.element_sum() * 4.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn shading_point_target_respects_destination_hemisphere_and_black_radiance() {
+        let point = ShadingPoint::new(Vec3::Y, Vec3::Y, Vec3::ONE, 0.0, 0.5);
+        for direction in [Vec3::NEG_Y, Vec3::X] {
+            let evaluation = point.evaluate_environment(direction, Vec3::ONE);
+            assert_eq!(evaluation.contribution, Vec3::ZERO);
+            assert_eq!(evaluation.p_hat(), 0.0);
+            assert_eq!(evaluation.candidate_weight(0.0), 0.0);
+        }
+        let black = point.evaluate_environment(Vec3::Y, Vec3::ZERO);
+        assert_eq!(black.contribution, Vec3::ZERO);
+        assert_eq!(black.candidate_weight(0.5), 0.0);
+    }
 
     #[test]
     fn samples_are_on_hemisphere_with_correct_pdf() {

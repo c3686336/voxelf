@@ -190,6 +190,7 @@ impl WgpuRenderer {
                         RendererMode::Reference,
                         "Reference direct illumination",
                     );
+                    ui.radio_value(&mut self.renderer, RendererMode::RestirDI, "ReSTIR DI");
                     ui.radio_value(&mut self.renderer, RendererMode::Albedo, "Albedo debug");
                     ui.add(egui::Slider::new(&mut self.samples_per_pixel, 1..=1024).text("Samples per pixel"));
                     ui.separator();
@@ -225,7 +226,6 @@ impl WgpuRenderer {
         state.raymarch.write_frame(
             &state.context,
             camera,
-            state.config.width as f32 / state.config.height as f32,
             shader::RenderParams::new(
                 self.svodag_depth,
                 root,
@@ -307,6 +307,7 @@ impl WgpuRenderer {
             .context
             .device
             .poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+        state.raymarch.advance_submitted_frame();
         self.seed = self.seed.wrapping_add(1);
         for id in &output.textures_delta.free {
             state.egui_renderer.free_texture(id);
@@ -361,7 +362,12 @@ impl WindowState {
             view_formats: vec![],
         };
         let scene = SceneResources::new(&context, &pending.words, pending.environment.as_deref())?;
-        let raymarch = RaymarchPass::new(&context, &scene, format)?;
+        let raymarch = RaymarchPass::new(
+            &context,
+            &scene,
+            format,
+            [config.width, config.height],
+        )?;
         let egui_context = egui::Context::default();
         let egui_state = egui_winit::State::new(
             egui_context.clone(),
@@ -409,6 +415,8 @@ impl WindowState {
                 size.width <= limit && size.height <= limit,
                 "Window exceeds the device texture extent limit"
             );
+            self.raymarch
+                .resize(&self.context, [size.width, size.height])?;
             self.config.width = size.width;
             self.config.height = size.height;
             self.surface.configure(&self.context.device, &self.config);

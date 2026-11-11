@@ -3,11 +3,32 @@
 
 use spirv_std::glam::{UVec2, Vec2, uvec2, vec2};
 
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum RngStream {
+    SamplePicking = 0,
+    SampleMerging = 1
+}
+
+#[inline]
+pub fn merge_counter(stream: RngStream, index: u32) -> u32 {
+    assert!(index < (1u32 << 30));
+
+    let c = ((stream as u32) << 30) | index;
+    c as u32
+}
+
 /// Two uniforms in [0, 1), addressed independently of sample count or call order.
 #[inline]
-pub fn sample_2d(pixel: UVec2, seed: u32, sample_index: u32) -> Vec2 {
-    let words = threefry2x32(uvec2(sample_index, seed), pixel);
+pub fn sample_2d(pixel: UVec2, seed: u32, index: u32) -> Vec2 {
+    let words = threefry2x32(uvec2(index, seed), pixel);
     vec2(uniform(words.x), uniform(words.y))
+}
+
+#[inline]
+pub fn sample(pixel: UVec2, seed: u32, index: u32) -> f32 {
+    let words = threefry2x32(uvec2(index, seed), pixel);
+    uniform(words.x)
 }
 
 fn uniform(word: u32) -> f32 {

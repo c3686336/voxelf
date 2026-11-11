@@ -31,25 +31,93 @@ cargo run --release
 There is no command-line parser. The window and validation capture are separate
 executables; configure the environment in their source or through the library API.
 
-The default reference renderer estimates linear, scene-referred radiance
-from the HDR environment using cosine-weighted Monte Carlo hemisphere samples,
-shadow rays, and the metallic-roughness GGX BRDF. The GUI selects this renderer
-or an albedo debug view and controls samples per pixel and material. The window
-advances a wrapping seed after each completed frame; increasing the sample count
-reduces per-frame noise. There is no temporal accumulation yet. This is
-single-bounce environment lighting, not indirect global illumination. The
-interactive display uses Reinhard tone mapping and sRGB encoding.
+Under =Renderer=, the GUI selects between =Reference direct illumination=
+(default), =ReSTIR DI=, and =Albedo debug=, and controls =Samples per pixel= and
+=Material=. To run in ReSTIR DI mode interactively, launch =cargo run --release=
+and select =Renderer= > =ReSTIR DI= in the =Voxelf= panel.
+
+The default reference renderer estimates linear, scene-referred radiance from
+the HDR environment using cosine-weighted Monte Carlo hemisphere samples, shadow
+rays, and the metallic-roughness GGX BRDF. =ReSTIR DI= performs per-pixel
+initial reservoir importance resampling (RIS) over =samples_per_pixel=
+cosine-weighted candidate directions and traces one shadow ray for the selected
+sample. The window advances a wrapping seed after each completed frame;
+increasing =Samples per pixel= increases Monte Carlo samples in reference mode
+or candidate proposals =M= in =ReSTIR DI= mode. Neither renderer accumulates
+radiance or merges reservoirs across frames. This is single-bounce environment
+lighting, not indirect global illumination.
+
+Sampling uses =shader::rng::sample_2d= and =shader::rng::sample= with
+[[https://github.com/DEShawResearch/random123][Random123's Threefry2x32-20]].
+The integer pixel coordinates form the key; =(counter, frame_seed)= forms the
+counter pair, where =rng::merge_counter(stream, sample_index)= packs a two-bit
+=RngStream= tag above the 30-bit sample index. Each sample is directly
+addressable, independent of sample count and call order, so replay does not
+require advancing mutable RNG state. Because =RngStream::SamplePicking= is =0=,
+=Reference= and =ReSTIR DI= generate identical candidate hemisphere directions
+for a given pixel and seed and share the same unbiased expected direct radiance;
+=ReSTIR DI= draws reservoir selection thresholds from =RngStream::SampleMerging=
+(=1=). At =samples_per_pixel = 1=, =ReSTIR DI= reduces to the exact same
+single-sample estimator as =Reference=. At =samples_per_pixel > 1=, =ReSTIR DI=
+evaluates all =M= unoccluded candidates and traces one visibility ray for the
+chosen sample instead of one per candidate (when visibility and normalized RGB
+chromaticity are constant across a pixel's candidates, the conditional RIS
+estimator also matches the candidate Monte Carlo average).
+
+Target evaluation is shared through =shader::reservoir::TargetEvaluator= and its
+shading-point implementation =shader::integrator::ShadingPoint=. =ShadingPoint=
+stores pure surface and view parameters only (=normal=, =view=, =albedo=,
+=metallic=, =roughness=); callers sample the environment texture first and pass
+incident radiance =incoming= into =evaluate(sample, incoming)= because =rust-gpu=
+forbids opaque texture and sampler handles inside structs. =TargetEvaluation=
+stores the unoccluded solid-angle RGB contribution
+=incoming * brdf(...) * max(N · L, 0)= and defines the scalar target density
+=p_hat= as the sum of its RGB channels (=contribution.element_sum()=), without
+shadow visibility. =TargetEvaluation::candidate_weight(q)= returns =p_hat / q=
+(or =0.0= when =q <= 0.0= or =p_hat <= 0.0=), and zero-weight candidates still
+count toward the proposal count =m=. =ReservoirBuilder::finalize(&target, incoming)=
+computes the resampling normalization weight =w = w_total / (m as f32 * p_hat(selected))=
+and returns both the finalized =Reservoir= and the selected =TargetEvaluation=
+so shading reuses the selected RGB contribution without re-evaluating the BRDF,
+then applies the single shadow visibility test to =finalized.w * selected.contribution=.
+
+For distant environment lighting, =Reservoir::shift_environment(&destination, incoming)=
+provides the identity direction shift (solid-angle Jacobian =J = 1=) to a
+destination =TargetEvaluator=, re-evaluating destination =p_hat= and returning
+a =ShiftedReservoir= with merge weight =destination_p_hat * self.w * self.m as f32=
+(or zero outside destination support). This is a directional shift-weight
+helper only, not a complete unbiased spatiotemporal reuse policy: source and
+destination proposal-support checks, MIS normalization, disocclusion rejection,
+reprojection, and neighbor selection are not implemented.
+
+=RaymarchPass= maintains two window-sized ping-pong storage buffers of
+=shader::reservoir::Reservoir= values and two frame bind groups with reversed
+buffer bindings. =Reservoir= is a 32-byte =#[repr(C)]= =Pod=/=Zeroable= record
+(=direction: [f32; 3]=, =w: f32=, =m: u32=, =sample_kind: u32= with =0= empty
+and =1= environment, and =padding: [u32; 2]=), so the buffer pair costs
+64 bytes/pixel (=2 * width * height * 32= bytes total). In descriptor set 1,
+binding 2 exposes the previous frame's reservoir buffer read-only
+(=_previous_reservoirs=) and binding 3 exposes the current frame's buffer
+read-write (=current_reservoirs=). Every fragment writes
+=current_reservoirs[pixel.y * width + pixel.x]= before the linear-capture or
+display return paths: =ReSTIR DI= surface hits store the finalized reservoir
+(with unoccluded =w=, prior to shadow ray visibility), whereas sky misses,
+=Reference=, and =Albedo= modes write =Reservoir::EMPTY=. Both interactive
+rendering and headless captures swap the ping-pong index after each submitted
+frame. Changing to a new nonzero physical extent validates device texture,
+storage-binding, buffer-size, and =1 << 24= viewport / =u32::MAX= pixel-index
+limits, reallocates both buffers, and clears history via zero initialization;
+unchanged or zero (minimized) extents preserve existing allocations and skip
+zero-extent draws. While reservoir output and ping-pong swapping are active,
+=_previous_reservoirs= is bound but not yet read or merged by the shader, so
+frame outputs remain independent of prior frames and deterministic for a given
+seed.
+
+The interactive display uses Reinhard tone mapping and sRGB encoding.
 The fragment entry point owns display policy: albedo hits bypass tone mapping,
 the sky does not, and linear validation captures bypass all display transforms.
 =shader::tonemap= contains only tone-mapping operators; =shader::color= contains
 the sRGB transfer function. Neither module decides when a transform is bypassed.
-
-Sampling uses =shader::rng::sample_2d= with
-[[https://github.com/DEShawResearch/random123][Random123's Threefry2x32-20]].
-The integer pixel coordinates form the key; =(sample_index, frame_seed)= is the
-counter. Each pair of uniforms is directly addressable, independent of sample
-count and call order, so replay does not require advancing mutable RNG state.
-The noise sequence differs from the former stateful hash RNG.
 
 Traversal uses an eight-entry stack and treats overflow as a miss; the supplied
 depth-7 scene fits that limit.
@@ -66,7 +134,9 @@ cargo run --release --bin capture
 
 This writes =reference.exr= at exactly 640×480, averaging 64 frames with 16
 samples per pixel per frame. Edit the recipe's constants and =RenderSettings=
-for another capture. No window system, swapchain, presentation, or GUI is used.
+for another capture (for example, =RenderSettings { renderer:
+voxelf::render::RendererMode::RestirDI, ..Default::default() }=). No window
+system, swapchain, presentation, or GUI is used.
 Capture and interactive rendering share scene resources and the raymarch pass,
 not their rendering loops.
 

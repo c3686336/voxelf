@@ -11,6 +11,9 @@ pub mod integrator;
 pub mod rng;
 pub mod svodag;
 pub mod tonemap;
+pub mod reservoir;
+
+use reservoir::Reservoir;
 
 use spirv_std::glam::{BVec3, Mat4, Vec2, Vec3, Vec4, uvec2, vec2, vec3, vec4};
 use spirv_std::image::Image2d;
@@ -27,6 +30,7 @@ const STACK_DEPTH: usize = 8;
 pub enum RendererMode {
     Reference = 0,
     Albedo = 1,
+    RestirDI = 2,
 }
 
 #[repr(C)]
@@ -84,6 +88,7 @@ pub struct CameraData {
     pub direction: Vec4,
     pub up: Vec4,
     pub right: Vec4,
+    /// Aspect ratio, physical framebuffer width and height, reserved.
     pub viewport: Vec4,
 }
 
@@ -94,7 +99,7 @@ impl CameraData {
             direction: vec4(direction[0], direction[1], direction[2], 0.0),
             up: vec4(up[0], up[1], up[2], 0.0),
             right: vec4(right[0], right[1], right[2], 0.0),
-            viewport: vec4(1.0, 0.0, 0.0, 0.0),
+            viewport: vec4(1.0, 1.0, 1.0, 0.0),
         }
     }
 }
@@ -420,13 +425,15 @@ pub fn main_fs(
     output: &mut Vec4,
     #[spirv(location = 0)] uv: Vec2,
     #[spirv(frag_coord)] frag_coord: Vec4,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] buffer: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] svodag_buffer: &[u32],
     #[spirv(descriptor_set = 0, binding = 1)] environment: &Image2d,
     #[spirv(descriptor_set = 0, binding = 2)] environment_sampler: &Sampler,
     #[spirv(storage_buffer, descriptor_set = 1, binding = 0)] camera: &[CameraData],
     #[spirv(uniform, descriptor_set = 1, binding = 1)] constants: &RenderParams,
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 2)] _previous_reservoirs: &[Reservoir],
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 3)] current_reservoirs: &mut [Reservoir],
 ) {
-    let svodag = SvodagView::from_slice(buffer);
+    let svodag = SvodagView::from_slice(svodag_buffer);
     let camera = camera[0];
 
     let camera_origin = vec4_to_vec3(camera.origin);
@@ -452,6 +459,7 @@ pub fn main_fs(
         svodag,
         constants.root_index,
     );
+    let mut reservoir = Reservoir::EMPTY;
     let radiance = if hit.found {
         integrator::shade(
             hit,
@@ -461,10 +469,13 @@ pub fn main_fs(
             svodag,
             environment,
             environment_sampler,
+            &mut reservoir,
         )
     } else {
         integrator::environment_radiance(environment, environment_sampler, ray_direction)
     };
+    let pixel_index = pixel.y * camera.viewport.y as u32 + pixel.x;
+    current_reservoirs[pixel_index as usize] = reservoir;
     if constants.linear_output != 0 {
         *output = vec4(radiance.x, radiance.y, radiance.z, 1.0);
         return;

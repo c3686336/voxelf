@@ -73,6 +73,7 @@ impl WgpuCapture {
             "The adapter cannot render and read back RGBA32Float radiance"
         );
         let scene = SceneResources::new(&context, words, environment)?;
+        let raymarch_pass = RaymarchPass::new(&context, &scene, format, extent)?;
         let texture = context.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Capture linear radiance"),
             size: wgpu::Extent3d {
@@ -94,7 +95,6 @@ impl WgpuCapture {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let raymarch_pass = RaymarchPass::new(&context, &scene, format)?;
         let constants = shader::RenderParams::new(
             depth,
             root,
@@ -110,7 +110,6 @@ impl WgpuCapture {
         raymarch_pass.write_frame(
             &context,
             settings.camera,
-            extent[0] as f32 / extent[1] as f32,
             constants,
         );
         let (map_sender, map_receiver) = mpsc::sync_channel(1);
@@ -166,6 +165,7 @@ impl CaptureBackend for WgpuCapture {
             self.texture.size(),
         );
         self.context.queue.submit([encoder.finish()]);
+        self.raymarch_pass.advance_submitted_frame();
         let slice = self.staging.slice(..);
         let sender = self.map_sender.clone();
         slice.map_async(wgpu::MapMode::Read, move |result| {
