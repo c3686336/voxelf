@@ -67,11 +67,12 @@ candidates, but only the final selected direction gets a visibility ray.
 * ReSTIR reuse
 
 A reservoir stores one environment direction, not an accumulated pixel color.
-=m= is candidate-count bookkeeping used by the MIS balance function, =w= is its
-normalized estimator weight, =p_hat= caches the selected sample's unoccluded
-target density, and =proposal_normal= identifies the hemisphere it represents.
-Reusing a direction never reuses old visibility: shadowing is checked at the
-current surface after both reuse passes.
+=m= is MIS confidence/candidate-count bookkeeping, =w= is its normalized estimator
+weight, and =p_hat= caches the selected sample's target at its own source surface.
+The source normal, view direction, albedo, metallic and roughness are preserved
+alongside it in =SurfaceData=. Cross-target evaluation uses this snapshot, not
+the destination's material or a cosine-proposal approximation. Visibility is
+checked at the current surface after both reuse passes.
 
 ** Reservoir weights
 
@@ -96,97 +97,107 @@ passes, =integrator::shade_reservoir= re-evaluates the selected sample's
 unoccluded RGB contribution in the final pass and traces the single shadow
 visibility ray before returning =reservoir.w * selected.contribution=.
 
-For distant environment lighting, =Reservoir::shift_environment(&destination, incoming)=
-provides the identity direction shift (solid-angle Jacobian =J = 1=) to a
-destination =TargetEvaluator=, re-evaluating destination =p_hat= and returning
-a =ShiftedReservoir= with merge weight =destination_p_hat * self.w * self.m as f32=
-(or zero outside destination support). This helper alone does not implement
-proposal-support checks, MIS normalization, reprojection, or neighbor selection.
-The temporal kernel uses =pairwise_canonical(canonical, previous)= and
-=pairwise_neighbor(previous, canonical)=, each returning a =ShiftedReservoir= for
-=ReservoirBuilder::merge=. They accept plain finalized =Reservoir= values.
-Each reservoir's cached =p_hat= must be evaluated at the same destination surface;
-history loading refreshes this cache without changing its source normalization =w=
-or recorded proposal hemisphere.
+Both passes use confidence-weighted defensive pairwise MIS. Let =c= denote the
+canonical source, =i= an accepted neighbor, =y_c= and =y_i= their selected
+directions, =Cn = sum_i M_i=, and =C = M_c + Cn=. The required target evaluations
+are:
 
-The two-source balance functions are =b_i(y) = M_i q_i(y) / sum_j(M_j q_j(y))=,
-where =q_i(y) = max(N_i · y, 0) / pi= uses each source's recorded hemisphere.
-They are partition-of-unity MIS weights, not PDFs of the RIS-selected directions.
-Each merge mass is =b_i(y_i) * W_i * p_hat_current(y_i)=. Finalization divides
-their sum by the selected destination target only; =m= remains merge-count
-metadata, not an additional normalization divisor. Identical hemispheres reduce
-to count-weighted reuse, while exclusive support gets full weight rather than
-being diluted by incompatible history. The helpers handle one pair; spatial
-reuse averages several such pair estimators.
+- =p_c(y_c)=: canonical reservoir's cached =p_hat=.
+- =p_i(y_i)=: neighbor reservoir's cached =p_hat=, preserved unchanged.
+- =p_c(y_i)=: neighbor direction evaluated at the canonical surface.
+- =p_i(y_c)=: canonical direction evaluated at the neighbor's stored surface.
+
+All are unoccluded RGB target sums, including the surface's BRDF and view.
+Distant-environment directions use the identity shift with solid-angle Jacobian
+=J = 1=. The defensive coefficients are:
+
+#+begin_example
+alpha_i = (Cn / C) * (M_i * p_i(y_i))
+                    / (Cn * p_i(y_i) + M_c * p_c(y_i))
+alpha_c = M_c / C
+        + sum_i((M_i / C) * (M_c * p_c(y_c))
+                         / (Cn * p_i(y_c) + M_c * p_c(y_c)))
+#+end_example
+
+=pairwise_neighbor= returns its =ShiftedReservoir= with merge mass
+=alpha_i * W_i * p_c(y_i)= and the corresponding canonical correction term.
+After all neighbors, =pairwise_canonical= adds the defensive =M_c / C= term and
+returns the canonical mass =alpha_c * W_c * p_c(y_c)=. Zero denominators produce
+zero terms. Canonical is merged exactly once, so =M_out = M_c + sum_i M_i=.
+=finalize_mis= divides total mass by the selected canonical-surface target once:
+there is no candidate-count division or pair-count average.
+
+This follows the defensive construction in the
+[[https://dqlin.xyz/data/paper/GRIS_supplemental.pdf][GRIS supplement, section S.1.2]].
+Valid zero-weight sources retain their counts: rejecting them based on their
+random selected outcome would change normalization.
 
 =shader::kernels::temporal= and =shader::kernels::spatial= in
 =shader/src/kernels.rs= are the editing points for temporal and spatial reuse.
 Each function receives the surface =Hit=, view vector, pixel coordinates,
 =MotionVector=, =CameraData=, =RenderParams=, =SvodagView=, environment texture and
-sampler, and a read-only input =Reservoir= slice. The fragment entry points
+sampler, and a read-only input =ReusePixel= slice. The fragment entry points
 (=main_fs_temporal= and =main_fs=, sharing =main_vs=) own the output buffer writes
 so neighbor reads in =spatial= are never in-place.
 
 ** Temporal pass
 
 1. =integrator::initial_reservoir= generates this pixel's fresh candidates and
-   returns one finalized reservoir. Its recorded normal is the current surface's
-   hemisphere, even when the selection is empty.
+   returns the finalized canonical reservoir.
 2. Reproject the current hit into the previous camera and check pixel/buffer
-   bounds. Missing history returns the fresh reservoir unchanged.
-3. Load the previous frame's final reservoir and cap its =m= to 20 candidates
-   before either MIS term. Its normalized =w= is not rescaled. This is a candidate
-   cap, not a 20-frame cap.
-4. Sample environment radiance in the history direction and evaluate its
-   =p_hat= at the current surface. Merge the fresh/history pair with the two
-   helpers below and separate =TemporalReuse= counters =0= and =1=.
-5. Evaluate the selected direction for =finalize_mis= and tag the result with the
-   current proposal hemisphere. There is one pair, so no pair-count averaging.
+   bounds. Missing or invalid source-surface history returns canonical unchanged.
+3. Load the previous frame's final reservoir and its shading snapshot. Cap its
+   =m= to 20 candidates before either MIS term; do not rescale =w=. This remains
+   an absolute candidate cap, not a 20-frame cap.
+4. Evaluate the two cross-targets using the current surface and historical
+   surface, including the historical view and material. Do not overwrite the
+   previous reservoir's source-local =p_hat=.
+5. Stream the history term, merge canonical once, and call =finalize_mis= at the
+   selected direction. Store the current surface snapshot with the result.
 
-Tagged zero-weight history still participates in the balance function; absent
-or untagged history contributes neither mass nor count. Pairwise MIS handles
-partially overlapping hemispheres without requiring identical normals.
-
-The shared reservoir API is:
+The shared streaming pattern is:
 
 #+begin_src rust
-let mut canonical = initial_builder.finalize(initial_target);
-if hit.normal.dot(view) > 0.0 {
-    canonical.set_proposal_normal(hit.normal);
-}
-let mut previous = previous_reservoirs[index];
-previous.p_hat = target.evaluate(previous.sample(), history_incoming).p_hat();
-
 let mut builder = ReservoirBuilder::new();
-builder.merge(pairwise_canonical(canonical, previous), canonical_coin);
-builder.merge(pairwise_neighbor(previous, canonical), neighbor_coin);
-let mut result = builder.finalize_mis(target.evaluate(builder.sample, selected_incoming));
-result.proposal_normal = canonical.proposal_normal;
+let mut correction_sum = 0.0;
+for neighbor in neighbors {
+    let (candidate, correction) = pairwise_neighbor(
+        neighbor.reservoir, canonical,
+        canonical_target_at_neighbor, neighbor_target_at_canonical,
+        total_neighbor_m,
+    );
+    builder.merge(candidate, neighbor_coin);
+    correction_sum += correction;
+}
+builder.merge(
+    pairwise_canonical(canonical, total_neighbor_m, correction_sum),
+    canonical_coin,
+);
+let result = builder.finalize_mis(selected_target);
 #+end_src
 
 ** Spatial pass
 
-1. The canonical source is this pixel's reservoir from the completed temporal
-   pass. The entire temporal buffer is immutable for this pass.
-2. Attempt =SPATIAL_SAMPLES = 5= pixel locations uniformly in a disk of
+1. The canonical source is this pixel's temporal reservoir and stored surface.
+   The entire temporal input buffer is immutable.
+2. Attempt =SPATIAL_SAMPLES = 5= locations uniformly in a disk of
    =SPATIAL_RADIUS = 30= physical pixels around the current pixel center.
-   Reject offscreen/nonfinite coordinates before converting to integers; index
-   accepted locations with =y * width + x=.
-3. Skip neighbors without recorded proposal support or candidate count. A valid
-   zero-weight neighbor is still accepted. Re-evaluate each accepted neighbor's
-   =p_hat= at the current surface, keeping its =w= and source hemisphere.
-4. Merge canonical/neighbor MIS terms for each accepted pair. If =K= pairs are
-   accepted, divide the accumulated merge mass by =K=, then call =finalize_mis=:
-   each pair estimates the entire integral, so summing pairs would multiply
-   brightness by =K=. Do not divide by =builder.m= instead.
-5. If no pair is accepted, return the canonical reservoir unchanged. Otherwise
-   keep the selected direction and record the current proposal hemisphere.
+   Reject offscreen/nonfinite coordinates before integer conversion, self,
+   duplicate pixels, and sources without valid shading data or candidate count.
+   Valid zero-weight/empty-selected sources remain eligible.
+3. Sum accepted neighbors' confidence =Cn= before computing any MIS term.
+4. Evaluate each neighbor's cross-targets and merge its weighted sample once,
+   accumulating its canonical correction. Cached source =p_hat= stays unchanged.
+5. Merge canonical exactly once with the accumulated correction, then
+   =finalize_mis=. No averaging step remains, and canonical's =m= is counted once.
+   With no accepted neighbors, return canonical unchanged.
 
-The disk PDF is =1 / (pi * radius^2)= in inverse pixel area. It is distinct from
-the light-direction proposal =q= used by MIS. No inverse disk-PDF factor enters
-the lighting estimate: this pass averages selected pair estimators rather than
-integrating over framebuffer area. Source counts are retained as bookkeeping;
-they are not a count of independent shadow rays.
+The disk density is =1 / (pi * radius^2)= in inverse pixel area. It selects pixels;
+it is not the density used by resampling MIS and introduces no inverse-area
+factor into the lighting estimate. Cross-targets add BRDF evaluations, not
+shadow rays. The final selected direction gets one current-surface shadow ray.
+No extra depth, normal-threshold or geometry-ID rejection heuristic is applied;
+the stored surface-valid flag rejects missing or back-facing source surfaces.
 
 ** Camera history and GPU buffers
 
@@ -211,34 +222,34 @@ use spirv_std::glam::UVec2;
 let extent = UVec2::new(camera.viewport.y as u32, camera.viewport.z as u32);
 
 if let Some(previous_pixel) = motion.previous_pixel(pixel, extent) {
-    // Load history at previous_pixel, then refresh its target at the current surface.
+    // Load the source snapshot and evaluate both cross-targets; preserve source p_hat.
 }
 #+end_src
 
-=RaymarchPass= maintains two window-sized storage buffers of
-=shader::reservoir::Reservoir= values with fixed roles rather than per-frame
-ping-pong state. =Reservoir= is a 32-byte =#[repr(C)]= =Pod=/=Zeroable= record
-(=direction: [f32; 3]=, =w: f32=, =m: u32=, =sample_kind: u32= with =0= empty
-and =1= environment, =proposal_normal: u32= encoding the six signed axis normals
-with zero meaning unavailable, and =p_hat: f32= caching the selected target density).
-The buffer pair still costs
-64 bytes/pixel (=2 * width * height * 32= bytes total). In =ReSTIR DI= mode,
-each frame records two distinct render passes in the same command encoder and
-submission:
-1. =main_fs_temporal= binds the previous frame's final reservoirs from buffer 1
-   read-only (descriptor set 1, binding 2) and writes this frame's intermediate temporal
-   reservoirs to buffer 0 (binding 3), with color writes disabled and attachment
-   contents discarded.
-2. Ending the temporal render pass lets =wgpu= synchronize buffer 0 storage
-   writes before the second pass reads them, without extra submissions or CPU
-   waits. =main_fs= then reads =temporal_reservoirs= from buffer 0 (binding 2),
-   runs =kernels::spatial= and =integrator::shade_reservoir=, stores the final
-   color attachment, and writes the resulting unoccluded reservoir to buffer 1
-   (binding 3) for the next frame.
+=RaymarchPass= maintains two window-sized storage buffers of =ReusePixel= records
+with fixed roles rather than per-frame ping-pong state. Each 80-byte record
+contains a 32-byte =Reservoir= and 48-byte =SurfaceData= snapshot. The reservoir
+stores =direction: [f32; 3]=, =w: f32=, =m: u32=, =sample_kind: u32=, padding and
+source-local =p_hat: f32=. =SurfaceData= preserves normal, view, albedo, metallic,
+roughness and source validity, including material changes between frames.
+Neither texture nor sampler handles enter these records.
+
+The buffer pair costs 160 bytes/pixel (=2 * width * height * 80= bytes total).
+Device storage-binding and buffer-size limits are validated using this larger
+stride, so the maximum supported extent may be lower than for reservoir-only
+storage. Bindings and pass count are unchanged. In =ReSTIR DI= mode, one encoder
+and submission record:
+
+1. =main_fs_temporal= reads the previous frame's final packets from buffer 1
+   (binding 2) and writes current temporal packets to buffer 0 (binding 3).
+2. Ending that pass synchronizes storage writes before =main_fs= reads buffer 0,
+   performs spatial MIS and final visibility, stores color, and writes final
+   packets with the current surface snapshot to buffer 1 for the next frame.
+
 =Reference= and =Albedo= modes skip the temporal pass and run only =main_fs=.
-Sky misses and non-ReSTIR modes write =Reservoir::EMPTY= to the output reservoir
-buffer, and GPU timestamp queries span from the start of the temporal pass to
-the end of the spatial pass (or the single pass in other modes). Changing to a
+Sky misses and non-ReSTIR modes write =ReusePixel::EMPTY=, clearing both reservoir
+and source-surface validity. GPU timestamps span both ReSTIR passes (or the
+single pass in other modes). Changing to a
 new nonzero physical extent validates device texture, storage-binding,
 buffer-size, and =1 << 24= viewport / =u32::MAX= pixel-index limits, reallocates
 both buffers, clears reservoir history via zero initialization, and invalidates

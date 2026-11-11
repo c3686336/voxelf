@@ -8,6 +8,68 @@ use spirv_std::num_traits::Float;
 use crate::reservoir::{LightSample, Reservoir, ReservoirBuilder, TargetEvaluation, TargetEvaluator};
 use crate::{Hit, RenderParams, SvodagView, brdf, rng, trace};
 
+/// Source-frame shading data retained alongside each reusable reservoir.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SurfaceData {
+    pub normal: [f32; 3],
+    pub metallic: f32,
+    pub view: [f32; 3],
+    pub roughness: f32,
+    pub albedo: [f32; 3],
+    pub valid: u32,
+}
+
+const _: [(); 48] = [(); core::mem::size_of::<SurfaceData>()];
+
+impl SurfaceData {
+    pub const EMPTY: Self = Self {
+        normal: [0.0; 3],
+        metallic: 0.0,
+        view: [0.0; 3],
+        roughness: 0.0,
+        albedo: [0.0; 3],
+        valid: 0,
+    };
+
+    pub fn new(hit: Hit, view: Vec3, constants: &RenderParams) -> Self {
+        Self {
+            normal: hit.normal.to_array(),
+            metallic: constants.metallic,
+            view: view.to_array(),
+            roughness: constants.roughness,
+            albedo: [constants.albedo_r, constants.albedo_g, constants.albedo_b],
+            valid: (hit.found && hit.normal.dot(view) > 0.0) as u32,
+        }
+    }
+
+    pub fn shading_point(&self) -> ShadingPoint {
+        ShadingPoint::new(
+            Vec3::from_array(self.normal),
+            Vec3::from_array(self.view),
+            Vec3::from_array(self.albedo),
+            self.metallic,
+            self.roughness,
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ReusePixel {
+    pub reservoir: Reservoir,
+    pub surface: SurfaceData,
+}
+
+const _: [(); 80] = [(); core::mem::size_of::<ReusePixel>()];
+
+impl ReusePixel {
+    pub const EMPTY: Self = Self {
+        reservoir: Reservoir::EMPTY,
+        surface: SurfaceData::EMPTY,
+    };
+}
+
 #[derive(Clone, Copy)]
 pub struct ShadingPoint {
     normal: Vec3,
@@ -153,12 +215,7 @@ pub fn initial_reservoir(
         LightSample::None => Vec3::ZERO,
     };
     let selected = target.evaluate(reservoir_builder.sample, incoming);
-    let mut reservoir = reservoir_builder.finalize(selected);
-    if hit.normal.dot(view) > 0.0 {
-        // Even an empty selection represents proposals from this hemisphere.
-        reservoir.set_proposal_normal(hit.normal);
-    }
-    reservoir
+    reservoir_builder.finalize(selected)
 }
 
 pub fn shade_reservoir(
@@ -236,6 +293,35 @@ mod tests {
         assert!((evaluation.contribution - expected).abs().max_element() < 1.0e-6);
         assert!((evaluation.p_hat() - expected.element_sum()).abs() < 1.0e-6);
         assert!((evaluation.candidate_weight(0.25) - expected.element_sum() * 4.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn stored_surface_preserves_historical_view_and_material() {
+        let hit = Hit { found: true, position: Vec3::ZERO, normal: Vec3::Y };
+        let historical_view = vec3(0.6, 0.8, 0.0);
+        let mut constants = RenderParams::new(
+            8, crate::SvoIndex(0), [0.8, 0.3, 0.1], 0.7, 0.25,
+            false, crate::RendererMode::RestirDI, 1, 0, false,
+        );
+        let surface = SurfaceData::new(hit, historical_view, &constants);
+        constants.albedo_r = 0.1;
+        constants.albedo_g = 0.9;
+        constants.albedo_b = 0.5;
+        constants.metallic = 0.0;
+        constants.roughness = 0.9;
+
+        let direction = vec3(-0.3, 0.9, 0.1).normalize();
+        let incoming = vec3(2.0, 3.0, 5.0);
+        let restored = surface.shading_point().evaluate_environment(direction, incoming);
+        let expected = ShadingPoint::new(
+            hit.normal, historical_view, vec3(0.8, 0.3, 0.1), 0.7, 0.25,
+        ).evaluate_environment(direction, incoming);
+        let current = SurfaceData::new(hit, Vec3::Y, &constants)
+            .shading_point().evaluate_environment(direction, incoming);
+
+        assert_eq!(surface.valid, 1);
+        assert!((restored.contribution - expected.contribution).abs().max_element() < 1.0e-6);
+        assert!((restored.contribution - current.contribution).abs().max_element() > 1.0e-3);
     }
 
     #[test]

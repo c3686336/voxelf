@@ -1,12 +1,12 @@
-use spirv_std::glam::{UVec2, Vec2, Vec3, vec3};
+use spirv_std::glam::{UVec2, Vec2, Vec3};
 use spirv_std::image::Image2d;
 use spirv_std::Sampler;
 
 use crate::{CameraData, Hit, RenderParams, SvodagView, integrator};
 use crate::motion::MotionVector;
-use crate::integrator::{ShadingPoint, environment_radiance};
+use crate::integrator::{ReusePixel, SurfaceData, environment_radiance};
 use crate::reservoir::{
-    LightSample, Reservoir, ReservoirBuilder, TargetEvaluation, TargetEvaluator,
+    LightSample, Reservoir, ReservoirBuilder, TargetEvaluator,
     pairwise_canonical, pairwise_neighbor,
 };
 use crate::rng;
@@ -14,7 +14,7 @@ use crate::rng;
 const SPATIAL_SAMPLES: u32 = 5;
 const SPATIAL_RADIUS: f32 = 30.0;
 
-/// Initial RIS plus checked pairwise-MIS temporal reuse for environment lighting.
+/// Fresh RIS plus one reprojected source using target-based defensive pairwise MIS.
 pub fn temporal(
     hit: Hit,
     view: Vec3,
@@ -25,58 +25,66 @@ pub fn temporal(
     _svodag: SvodagView,
     environment: &Image2d,
     sampler: &Sampler,
-    previous_reservoirs: &[Reservoir],
+    previous_pixels: &[ReusePixel],
 ) -> Reservoir {
-    let initial = integrator::initial_reservoir(hit, view, pixel, constants, environment, sampler);
-    let albedo: Vec3 = vec3(constants.albedo_r, constants.albedo_g, constants.albedo_b);
-    let target = ShadingPoint::new(
-        hit.normal, view, albedo, constants.metallic, constants.roughness,
-    );
-
+    let canonical = integrator::initial_reservoir(hit, view, pixel, constants, environment, sampler);
+    let surface = SurfaceData::new(hit, view, constants);
+    if surface.valid == 0 {
+        return canonical;
+    }
     let extent = UVec2::new(camera.viewport.y as u32, camera.viewport.z as u32);
-    if let Some(previous_pixel) = motion.previous_pixel(pixel, extent) {
-        let index = (previous_pixel.y * extent.x + previous_pixel.x) as usize;
-        if index < previous_reservoirs.len() {
-            let mut previous = previous_reservoirs[index];
-            previous.cap_m();
-            if initial.proposal_normal != 0 && previous.m > 0 && previous.proposal_normal != 0 {
-                let history_incoming = match previous.sample() {
-                    LightSample::Environment(light) => environment_radiance(environment, sampler, light),
-                    LightSample::None => Vec3::ZERO,
-                };
-                previous.p_hat = target.evaluate(previous.sample(), history_incoming).p_hat();
-                let mut builder = ReservoirBuilder::new();
-                builder.merge(
-                    pairwise_canonical(initial, previous),
-                    rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::TemporalReuse, 0)),
-                );
-                builder.merge(
-                    pairwise_neighbor(previous, initial),
-                    rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::TemporalReuse, 1)),
-                );
-                let incoming = if builder.sample == previous.sample() {
-                    history_incoming
-                } else {
-                    match builder.sample {
-                        LightSample::Environment(light) => environment_radiance(environment, sampler, light),
-                        LightSample::None => Vec3::ZERO,
-                    }
-                };
-                let mut result = builder.finalize_mis(target.evaluate(builder.sample, incoming));
-                result.proposal_normal = initial.proposal_normal;
-                return result;
-            }
-        }
+    let Some(previous_pixel) = motion.previous_pixel(pixel, extent) else {
+        return canonical;
+    };
+    let index = (previous_pixel.y * extent.x + previous_pixel.x) as usize;
+    if index >= previous_pixels.len() {
+        return canonical;
+    }
+    let source = &previous_pixels[index];
+    if source.surface.valid == 0 || source.reservoir.m == 0 {
+        return canonical;
     }
 
-    initial
+    let target = surface.shading_point();
+    let source_target = source.surface.shading_point();
+    let mut previous = source.reservoir;
+    previous.cap_m();
+    let canonical_incoming = match canonical.sample() {
+        LightSample::Environment(light) => environment_radiance(environment, sampler, light),
+        LightSample::None => Vec3::ZERO,
+    };
+    let previous_incoming = match previous.sample() {
+        LightSample::Environment(light) => environment_radiance(environment, sampler, light),
+        LightSample::None => Vec3::ZERO,
+    };
+    // Source caches remain source evaluations. Only the two cross-targets are new.
+    let canonical_at_previous = target.evaluate(previous.sample(), previous_incoming).p_hat();
+    let previous_at_canonical = source_target.evaluate(canonical.sample(), canonical_incoming).p_hat();
+    let (candidate, canonical_correction) = pairwise_neighbor(
+        previous, canonical, canonical_at_previous, previous_at_canonical, previous.m,
+    );
+    let mut builder = ReservoirBuilder::new();
+    builder.merge(
+        candidate,
+        rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::TemporalReuse, 0)),
+    );
+    builder.merge(
+        pairwise_canonical(canonical, previous.m, canonical_correction),
+        rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::TemporalReuse, 1)),
+    );
+    let incoming = if builder.sample == previous.sample() {
+        previous_incoming
+    } else {
+        canonical_incoming
+    };
+    builder.finalize_mis(target.evaluate(builder.sample, incoming))
 }
 
-/// Averages canonical/neighbor pair estimators from this frame's temporal buffer.
+/// Streams distinct source neighbors once, then merges the canonical source once.
 /// Input is immutable; the fragment entry point owns the final-buffer write.
 pub fn spatial(
-    hit: Hit,
-    view: Vec3,
+    _hit: Hit,
+    _view: Vec3,
     pixel: UVec2,
     _motion: MotionVector,
     camera: &CameraData,
@@ -84,61 +92,61 @@ pub fn spatial(
     _svodag: SvodagView,
     environment: &Image2d,
     sampler: &Sampler,
-    temporal_reservoirs: &[Reservoir],
+    temporal_pixels: &[ReusePixel],
 ) -> Reservoir {
     let extent = UVec2::new(camera.viewport.y as u32, camera.viewport.z as u32);
-    let initial = temporal_reservoirs[(pixel.y * extent.x + pixel.x) as usize];
-    if initial.proposal_normal == 0 {
-        return initial;
+    let current_index = (pixel.y * extent.x + pixel.x) as usize;
+    let current = &temporal_pixels[current_index];
+    let canonical = current.reservoir;
+    if current.surface.valid == 0 {
+        return canonical;
     }
-    let albedo: Vec3 = vec3(constants.albedo_r, constants.albedo_g, constants.albedo_b);
-    let target = ShadingPoint::new(
-        hit.normal, view, albedo, constants.metallic, constants.roughness,
+    // Confidence Cn must be known before streaming any neighbor MIS term.
+    let (indices, count, neighbor_m) = spatial_neighbor_indices(
+        pixel, extent, constants.seed, temporal_pixels,
     );
-
-    let origin = pixel.as_vec2() + Vec2::splat(0.5);
-
-    let mut builder = ReservoirBuilder::new();
-    let mut accepted_pairs = 0;
-
-    for neighbor_index in 0..SPATIAL_SAMPLES {
-        let u = rng::sample_2d(pixel, constants.seed, rng::merge_counter(rng::RngStream::SpatialPick, neighbor_index));
-        let (neighbor_position, _) = integrator::sample_disc(origin, SPATIAL_RADIUS, u);
-        let Some(index) = spatial_neighbor_index(neighbor_position, extent) else {
-            continue;
-        };
-        if index >= temporal_reservoirs.len() {
-            continue;
-        }
-        let mut neighbor = temporal_reservoirs[index];
-
-        if neighbor.m > 0 && neighbor.proposal_normal != 0 {
-            let neighbor_incoming = match neighbor.sample() {
-                LightSample::Environment(light) => environment_radiance(environment, sampler, light),
-                LightSample::None => Vec3::ZERO,
-            };
-            neighbor.p_hat = target.evaluate(neighbor.sample(), neighbor_incoming).p_hat();
-
-            builder.merge(
-                pairwise_canonical(initial, neighbor),
-                rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::SpatialMergingCannonical, neighbor_index))
-            );
-
-            builder.merge(
-                pairwise_neighbor(neighbor, initial),
-                rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::SpatialMergingNeighbor, neighbor_index))
-            );
-            accepted_pairs += 1;
-        }
+    if count == 0 {
+        return canonical;
     }
 
+    let target = current.surface.shading_point();
+    let canonical_incoming = match canonical.sample() {
+        LightSample::Environment(light) => environment_radiance(environment, sampler, light),
+        LightSample::None => Vec3::ZERO,
+    };
+    let mut builder = ReservoirBuilder::new();
+    let mut canonical_correction = 0.0;
+    for neighbor_index in 0..count {
+        let source = &temporal_pixels[indices[neighbor_index] as usize];
+        let neighbor = source.reservoir;
+        let neighbor_incoming = match neighbor.sample() {
+            LightSample::Environment(light) => environment_radiance(environment, sampler, light),
+            LightSample::None => Vec3::ZERO,
+        };
+        let canonical_at_neighbor = target.evaluate(neighbor.sample(), neighbor_incoming).p_hat();
+        let neighbor_at_canonical = source.surface.shading_point()
+            .evaluate(canonical.sample(), canonical_incoming).p_hat();
+        let (candidate, correction) = pairwise_neighbor(
+            neighbor, canonical, canonical_at_neighbor, neighbor_at_canonical, neighbor_m,
+        );
+        canonical_correction += correction;
+        builder.merge(
+            candidate,
+            rng::sample(
+                pixel, constants.seed,
+                rng::merge_counter(rng::RngStream::SpatialMergingNeighbor, neighbor_index as u32),
+            ),
+        );
+    }
+    builder.merge(
+        pairwise_canonical(canonical, neighbor_m, canonical_correction),
+        rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::SpatialMergingCannonical, 0)),
+    );
     let incoming = match builder.sample {
         LightSample::Environment(light) => environment_radiance(environment, sampler, light),
         LightSample::None => Vec3::ZERO,
     };
-
-    let selected = target.evaluate(builder.sample, incoming);
-    finalize_spatial(&mut builder, initial, selected, accepted_pairs)
+    builder.finalize_mis(target.evaluate(builder.sample, incoming))
 }
 
 fn spatial_neighbor_index(position: Vec2, extent: UVec2) -> Option<usize> {
@@ -151,20 +159,41 @@ fn spatial_neighbor_index(position: Vec2, extent: UVec2) -> Option<usize> {
     Some((pixel.y * extent.x + pixel.x) as usize)
 }
 
-fn finalize_spatial(
-    builder: &mut ReservoirBuilder,
-    canonical: Reservoir,
-    selected: TargetEvaluation,
-    accepted_pairs: u32,
-) -> Reservoir {
-    if accepted_pairs == 0 {
-        return canonical;
+fn spatial_neighbor_indices(
+    pixel: UVec2,
+    extent: UVec2,
+    seed: u32,
+    pixels: &[ReusePixel],
+) -> ([u32; SPATIAL_SAMPLES as usize], usize, u32) {
+    let current_index = (pixel.y * extent.x + pixel.x) as usize;
+    let origin = pixel.as_vec2() + Vec2::splat(0.5);
+    let mut indices = [u32::MAX; SPATIAL_SAMPLES as usize];
+    let mut count = 0;
+    let mut total_m = 0;
+    for sample_index in 0..SPATIAL_SAMPLES {
+        let u = rng::sample_2d(pixel, seed, rng::merge_counter(rng::RngStream::SpatialPick, sample_index));
+        let (position, _) = integrator::sample_disc(origin, SPATIAL_RADIUS, u);
+        let Some(index) = spatial_neighbor_index(position, extent) else {
+            continue;
+        };
+        if index >= pixels.len() || index == current_index {
+            continue;
+        }
+        let source = &pixels[index];
+        if source.surface.valid == 0 || source.reservoir.m == 0 {
+            continue;
+        }
+        let mut duplicate = false;
+        for previous in 0..count {
+            duplicate |= indices[previous] == index as u32;
+        }
+        if !duplicate {
+            indices[count] = index as u32;
+            count += 1;
+            total_m += source.reservoir.m;
+        }
     }
-    // Each pair estimates the full integral. Average pairs, not candidate counts.
-    builder.w_total /= accepted_pairs as f32;
-    let mut result = builder.finalize_mis(selected);
-    result.proposal_normal = canonical.proposal_normal;
-    result
+    (indices, count, total_m)
 }
 
 #[cfg(test)]
@@ -172,18 +201,6 @@ mod tests {
     use super::*;
     use spirv_std::glam::vec2;
 
-    fn canonical() -> Reservoir {
-        let mut reservoir = Reservoir {
-            direction: [0.0, 0.0, 1.0],
-            w: 2.0,
-            m: 1,
-            sample_kind: 1,
-            proposal_normal: 0,
-            p_hat: 3.0,
-        };
-        reservoir.set_proposal_normal(Vec3::Z);
-        reservoir
-    }
 
     #[test]
     fn spatial_indices_use_physical_width_and_reject_before_integer_conversion() {
@@ -203,31 +220,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn spatial_pair_average_does_not_multiply_radiance_by_neighbor_count() {
-        let canonical = canonical();
-        let mut builder = ReservoirBuilder::new();
-        for _ in 0..SPATIAL_SAMPLES {
-            builder.merge(pairwise_canonical(canonical, canonical), 0.5);
-            builder.merge(pairwise_neighbor(canonical, canonical), 0.5);
-        }
-        let selected = TargetEvaluation { contribution: Vec3::ONE };
-        let result = finalize_spatial(&mut builder, canonical, selected, SPATIAL_SAMPLES);
-        assert_eq!(result.sample(), canonical.sample());
-        assert!((result.w - 2.0).abs() < 1e-6);
-        assert_eq!(result.p_hat, 3.0);
-    }
-
-    #[test]
-    fn spatial_without_neighbors_preserves_canonical_estimate() {
-        let canonical = canonical();
-        let result = finalize_spatial(
-            &mut ReservoirBuilder::new(), canonical, TargetEvaluation::ZERO, 0,
-        );
-        assert_eq!(result.sample(), canonical.sample());
-        assert_eq!(result.w, canonical.w);
-        assert_eq!(result.m, canonical.m);
-        assert_eq!(result.p_hat, canonical.p_hat);
-        assert_eq!(result.proposal_normal, canonical.proposal_normal);
-    }
 }

@@ -4,7 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::num::NonZeroU64;
 use wgpu::util::DeviceExt;
 
-const RESERVOIR_STRIDE: u64 = std::mem::size_of::<shader::reservoir::Reservoir>() as u64;
+const REUSE_PIXEL_STRIDE: u64 = std::mem::size_of::<shader::integrator::ReusePixel>() as u64;
 
 type CameraData = [[f32; 4]; 5];
 
@@ -107,7 +107,7 @@ impl RaymarchPass {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(RESERVOIR_STRIDE),
+                        min_binding_size: NonZeroU64::new(REUSE_PIXEL_STRIDE),
                     },
                     count: None,
                 },
@@ -117,7 +117,7 @@ impl RaymarchPass {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: false },
                         has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(RESERVOIR_STRIDE),
+                        min_binding_size: NonZeroU64::new(REUSE_PIXEL_STRIDE),
                     },
                     count: None,
                 },
@@ -210,31 +210,31 @@ impl RaymarchPass {
     }
 
     fn reservoir_buffer_size(limits: &wgpu::Limits, extent: [u32; 2]) -> Result<u64> {
-        ensure!(!extent.contains(&0), "Reservoir extent must be nonzero");
+        ensure!(!extent.contains(&0), "Reuse pixel extent must be nonzero");
         ensure!(
             extent.iter().all(|&dimension| dimension <= limits.max_texture_dimension_2d),
-            "Reservoir extent {extent:?} exceeds the device's texture extent limit {}",
+            "Reuse pixel extent {extent:?} exceeds the device's texture extent limit {}",
             limits.max_texture_dimension_2d
         );
         ensure!(
             extent.iter().all(|&dimension| dimension <= (1 << 24)),
-            "Reservoir extent {extent:?} cannot be represented exactly in the camera viewport"
+            "Reuse pixel extent {extent:?} cannot be represented exactly in the camera viewport"
         );
         let pixels = u64::from(extent[0]) * u64::from(extent[1]);
         ensure!(
             pixels <= u64::from(u32::MAX),
-            "Reservoir extent {extent:?} exceeds the shader's pixel index limit"
+            "Reuse pixel extent {extent:?} exceeds the shader's pixel index limit"
         );
-        let bytes = pixels.checked_mul(RESERVOIR_STRIDE).context("Reservoir buffer size overflow")?;
-        usize::try_from(bytes).context("Reservoir buffer exceeds the host address space")?;
+        let bytes = pixels.checked_mul(REUSE_PIXEL_STRIDE).context("Reuse pixel buffer size overflow")?;
+        usize::try_from(bytes).context("Reuse pixel buffer exceeds the host address space")?;
         ensure!(
             bytes <= u64::from(limits.max_storage_buffer_binding_size),
-            "Reservoir extent {extent:?} requires {bytes} bytes per buffer, exceeding the storage binding limit {}",
+            "Reuse pixel extent {extent:?} requires {bytes} bytes per buffer, exceeding the storage binding limit {}",
             limits.max_storage_buffer_binding_size
         );
         ensure!(
             bytes <= limits.max_buffer_size,
-            "Reservoir extent {extent:?} requires {bytes} bytes per buffer, exceeding the buffer limit {}",
+            "Reuse pixel extent {extent:?} requires {bytes} bytes per buffer, exceeding the buffer limit {}",
             limits.max_buffer_size
         );
         Ok(bytes)
@@ -249,7 +249,7 @@ impl RaymarchPass {
     ) -> ReservoirHistory {
         let buffers: [wgpu::Buffer; 2] = std::array::from_fn(|index| {
             context.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(if index == 0 { "Temporal reservoirs" } else { "Final reservoirs" }),
+                label: Some(if index == 0 { "Temporal reuse pixels" } else { "Final reuse pixels" }),
                 size: bytes,
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_SRC

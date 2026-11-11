@@ -15,7 +15,7 @@ pub mod svodag;
 pub mod tonemap;
 pub mod reservoir;
 
-use reservoir::Reservoir;
+use integrator::{ReusePixel, SurfaceData};
 
 use spirv_std::glam::{BVec3, Mat4, Vec2, Vec3, Vec4, uvec2, vec2, vec3, vec4};
 use spirv_std::image::Image2d;
@@ -459,25 +459,29 @@ pub fn main_fs_temporal(
     #[spirv(descriptor_set = 0, binding = 2)] environment_sampler: &Sampler,
     #[spirv(storage_buffer, descriptor_set = 1, binding = 0)] camera: &[CameraData],
     #[spirv(uniform, descriptor_set = 1, binding = 1)] constants: &RenderParams,
-    #[spirv(storage_buffer, descriptor_set = 1, binding = 2)] previous_reservoirs: &[Reservoir],
-    #[spirv(storage_buffer, descriptor_set = 1, binding = 3)] temporal_reservoirs: &mut [Reservoir],
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 2)] previous_reservoirs: &[ReusePixel],
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 3)] temporal_reservoirs: &mut [ReusePixel],
 ) {
     let svodag = SvodagView::from_slice(svodag_buffer);
     let previous_camera = camera[1];
     let camera = camera[0];
     let pixel = uvec2(frag_coord.x as u32, frag_coord.y as u32);
     let (hit, ray_direction) = primary_hit(uv, &camera, constants, svodag);
-    let reservoir = if hit.found && constants.renderer == RendererMode::RestirDI {
+    let reuse_pixel = if hit.found && constants.renderer == RendererMode::RestirDI {
         let motion = motion::camera_motion(hit.position, vec2(frag_coord.x, frag_coord.y), &camera, &previous_camera);
-        kernels::temporal(
+        let reservoir = kernels::temporal(
             hit, -ray_direction, pixel, motion, &camera, constants, svodag,
             environment, environment_sampler, previous_reservoirs,
-        )
+        );
+        ReusePixel {
+            reservoir,
+            surface: SurfaceData::new(hit, -ray_direction, constants),
+        }
     } else {
-        Reservoir::EMPTY
+        ReusePixel::EMPTY
     };
     let pixel_index = pixel.y * camera.viewport.y as u32 + pixel.x;
-    temporal_reservoirs[pixel_index as usize] = reservoir;
+    temporal_reservoirs[pixel_index as usize] = reuse_pixel;
 }
 
 #[unsafe(no_mangle)]
@@ -491,8 +495,8 @@ pub fn main_fs(
     #[spirv(descriptor_set = 0, binding = 2)] environment_sampler: &Sampler,
     #[spirv(storage_buffer, descriptor_set = 1, binding = 0)] camera: &[CameraData],
     #[spirv(uniform, descriptor_set = 1, binding = 1)] constants: &RenderParams,
-    #[spirv(storage_buffer, descriptor_set = 1, binding = 2)] temporal_reservoirs: &[Reservoir],
-    #[spirv(storage_buffer, descriptor_set = 1, binding = 3)] current_reservoirs: &mut [Reservoir],
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 2)] temporal_reservoirs: &[ReusePixel],
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 3)] current_reservoirs: &mut [ReusePixel],
 ) {
     let svodag = SvodagView::from_slice(svodag_buffer);
     let previous_camera = camera[1];
@@ -501,7 +505,7 @@ pub fn main_fs(
     let (hit, ray_direction) = primary_hit(uv, &camera, constants, svodag);
     let pixel = uvec2(frag_coord.x as u32, frag_coord.y as u32);
 
-    let mut reservoir = Reservoir::EMPTY;
+    let mut reuse_pixel = ReusePixel::EMPTY;
     let radiance = if hit.found {
         match constants.renderer {
             RendererMode::Reference => integrator::reference(
@@ -510,10 +514,14 @@ pub fn main_fs(
             RendererMode::Albedo => vec3(constants.albedo_r, constants.albedo_g, constants.albedo_b),
             RendererMode::RestirDI => {
                 let motion = motion::camera_motion(hit.position, vec2(frag_coord.x, frag_coord.y), &camera, &previous_camera);
-                reservoir = kernels::spatial(
+                let reservoir = kernels::spatial(
                     hit, -ray_direction, pixel, motion, &camera, constants, svodag,
                     environment, environment_sampler, temporal_reservoirs,
                 );
+                reuse_pixel = ReusePixel {
+                    reservoir,
+                    surface: SurfaceData::new(hit, -ray_direction, constants),
+                };
                 integrator::shade_reservoir(
                     hit, -ray_direction, constants, svodag, environment,
                     environment_sampler, reservoir,
@@ -524,7 +532,7 @@ pub fn main_fs(
         integrator::environment_radiance(environment, environment_sampler, ray_direction)
     };
     let pixel_index = pixel.y * camera.viewport.y as u32 + pixel.x;
-    current_reservoirs[pixel_index as usize] = reservoir;
+    current_reservoirs[pixel_index as usize] = reuse_pixel;
     if constants.linear_output != 0 {
         *output = vec4(radiance.x, radiance.y, radiance.z, 1.0);
         return;

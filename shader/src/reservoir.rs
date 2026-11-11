@@ -102,8 +102,8 @@ pub struct Reservoir {
     pub w: f32,
     pub m: u32,
     pub sample_kind: u32,
-    pub proposal_normal: u32,
-    /// Selected target density. Refresh at the destination before pairwise reuse.
+    pub padding: u32,
+    /// Selected target density at this reservoir's source shading point.
     pub p_hat: f32,
 }
 
@@ -115,7 +115,7 @@ impl Reservoir {
         w: 0.0,
         m: 0,
         sample_kind: 0,
-        proposal_normal: 0,
+        padding: 0,
         p_hat: 0.0,
     };
 
@@ -129,16 +129,10 @@ impl Reservoir {
             w,
             m,
             sample_kind,
-            proposal_normal: 0,
+            padding: 0,
             p_hat: 0.0,
         }
     }
-
-    /// Records the axis-aligned hemisphere used to generate candidates.
-    pub fn set_proposal_normal(&mut self, normal: Vec3) {
-        self.proposal_normal = encode_proposal_normal(normal);
-    }
-
 
     pub fn sample(&self) -> LightSample {
         match self.sample_kind {
@@ -147,89 +141,9 @@ impl Reservoir {
         }
     }
 
-    /// Shifts a distant-environment reservoir to a `destination` target while
-    /// preserving light direction (solid-angle Jacobian `J = 1`).
-    ///
-    /// Re-evaluates `p_hat` at `destination` (yielding zero outside the
-    /// destination target support) and returns the resampling weight
-    /// `destination_p_hat * self.w * self.m` alongside the source sample count.
-    /// This helper only computes the directional shift weight; it does not
-    /// implement a full unbiased spatiotemporal merge policy (source/destination
-    /// proposal-support policy, MIS normalization, disocclusion rejection, and
-    /// reprojection are not handled here).
-    pub fn shift_environment<T: TargetEvaluator>(
-        &self,
-        destination: &T,
-        incoming: Vec3,
-    ) -> ShiftedReservoir {
-        let sample = self.sample();
-        if let LightSample::Environment(_) = sample {
-            if self.m > 0 && self.w > 0.0 {
-                let p_hat = destination.evaluate(sample, incoming).p_hat();
-                let w = if p_hat > 0.0 {
-                    p_hat * self.w * self.m as f32
-                } else {
-                    0.0
-                };
-                return ShiftedReservoir {
-                    sample,
-                    w,
-                    m: self.m,
-                };
-            }
-        }
-        ShiftedReservoir {
-            sample: LightSample::None,
-            w: 0.0,
-            m: self.m,
-        }
-    }
-
     pub fn cap_m(&mut self) {
         self.m = u32::min(MAX_CANDIDATES, self.m);
     }
-}
-
-fn encode_proposal_normal(normal: Vec3) -> u32 {
-    if normal == Vec3::X {
-        1
-    } else if normal == -Vec3::X {
-        2
-    } else if normal == Vec3::Y {
-        3
-    } else if normal == -Vec3::Y {
-        4
-    } else if normal == Vec3::Z {
-        5
-    } else if normal == -Vec3::Z {
-        6
-    } else {
-        0
-    }
-}
-
-/// Cosine PDF without its common 1/pi factor, which cancels in the balance ratio.
-fn proposal_cosine(normal: u32, sample: LightSample) -> f32 {
-    if let LightSample::Environment(direction) = sample {
-        let cosine = match normal {
-            1 => direction.x,
-            2 => -direction.x,
-            3 => direction.y,
-            4 => -direction.y,
-            5 => direction.z,
-            6 => -direction.z,
-            _ => 0.0,
-        };
-        cosine.max(0.0)
-    } else {
-        0.0
-    }
-}
-
-fn pairwise_balance(normal: u32, other_normal: u32, sample: LightSample, m: u32, other_m: u32) -> f32 {
-    let own = m as f32 * proposal_cosine(normal, sample);
-    let total = own + other_m as f32 * proposal_cosine(other_normal, sample);
-    if total > 0.0 { own / total } else { 0.0 }
 }
 
 #[derive(Clone, Copy)]
@@ -239,44 +153,64 @@ pub struct ShiftedReservoir {
     pub m: u32,
 }
 
-/// Canonical MIS mass, or the original estimate when neighbor support is unknown.
-/// Both reservoirs' cached p_hat values must describe the same destination.
-pub fn pairwise_canonical(canonical: Reservoir, neighbor: Reservoir) -> ShiftedReservoir {
-    let balance = if pairwise_available(&canonical, &neighbor) {
-        pairwise_balance(
-            canonical.proposal_normal, neighbor.proposal_normal,
-            canonical.sample(), canonical.m, neighbor.m,
-        )
+/// Defensive pairwise MIS mass for the canonical sample, merged exactly once.
+pub fn pairwise_canonical(
+    canonical: Reservoir,
+    total_neighbor_m: u32,
+    correction_sum: f32,
+) -> ShiftedReservoir {
+    let canonical_m = canonical.m as f32;
+    let total_m = canonical_m + total_neighbor_m as f32;
+    let defensive_weight = if total_m > 0.0 {
+        canonical_m / total_m
     } else {
-        1.0
+        0.0
     };
     ShiftedReservoir {
         sample: canonical.sample(),
-        w: balance * canonical.w * canonical.p_hat,
+        w: (defensive_weight + correction_sum) * canonical.w * canonical.p_hat,
         m: canonical.m,
     }
 }
 
-/// Neighbor MIS mass. Missing support contributes neither mass nor count.
-/// The neighbor's cached p_hat must be refreshed at the canonical destination.
-pub fn pairwise_neighbor(neighbor: Reservoir, canonical: Reservoir) -> ShiftedReservoir {
-    if !pairwise_available(&canonical, &neighbor) {
-        return ShiftedReservoir { sample: LightSample::None, w: 0.0, m: 0 };
-    }
-    let balance = pairwise_balance(
-        neighbor.proposal_normal, canonical.proposal_normal,
-        neighbor.sample(), neighbor.m, canonical.m,
-    );
-    ShiftedReservoir {
-        sample: neighbor.sample(),
-        w: balance * neighbor.w * neighbor.p_hat,
-        m: neighbor.m,
-    }
-}
-
-fn pairwise_available(canonical: &Reservoir, neighbor: &Reservoir) -> bool {
-    canonical.m > 0 && neighbor.m > 0
-        && canonical.proposal_normal != 0 && neighbor.proposal_normal != 0
+/// Neighbor mass and its canonical correction, evaluated at both source surfaces.
+///
+/// Cached `p_hat` values remain source-local. Cross targets evaluate the neighbor
+/// sample at the canonical surface and the canonical sample at the neighbor
+/// surface, respectively. Zero-mass and empty-selected sources still retain M.
+pub fn pairwise_neighbor(
+    neighbor: Reservoir,
+    canonical: Reservoir,
+    canonical_target_at_neighbor: f32,
+    neighbor_target_at_canonical: f32,
+    total_neighbor_m: u32,
+) -> (ShiftedReservoir, f32) {
+    let canonical_m = canonical.m as f32;
+    let neighbor_m = neighbor.m as f32;
+    let all_neighbor_m = total_neighbor_m as f32;
+    let total_m = canonical_m + all_neighbor_m;
+    let neighbor_denominator =
+        all_neighbor_m * neighbor.p_hat + canonical_m * canonical_target_at_neighbor;
+    let canonical_denominator =
+        all_neighbor_m * neighbor_target_at_canonical + canonical_m * canonical.p_hat;
+    let alpha = if total_m > 0.0 && neighbor_denominator > 0.0 {
+        (all_neighbor_m / total_m) * (neighbor_m * neighbor.p_hat / neighbor_denominator)
+    } else {
+        0.0
+    };
+    let correction = if total_m > 0.0 && canonical_denominator > 0.0 {
+        (neighbor_m / total_m) * (canonical_m * canonical.p_hat / canonical_denominator)
+    } else {
+        0.0
+    };
+    (
+        ShiftedReservoir {
+            sample: neighbor.sample(),
+            w: alpha * neighbor.w * canonical_target_at_neighbor,
+            m: neighbor.m,
+        },
+        correction,
+    )
 }
 
 
@@ -319,163 +253,260 @@ mod tests {
         builder
     }
 
-    struct CosineTarget(Vec3);
-
-    impl TargetEvaluator for CosineTarget {
-        fn evaluate(&self, sample: LightSample, incoming: Vec3) -> TargetEvaluation {
-            let contribution = match sample {
-                LightSample::Environment(direction) => incoming * self.0.dot(direction).max(0.0),
-                LightSample::None => Vec3::ZERO,
-            };
-            TargetEvaluation { contribution }
-        }
-    }
-
-    fn tagged(sample: LightSample, w: f32, m: u32, normal: Vec3) -> Reservoir {
+    fn source(sample: LightSample, w: f32, m: u32, p_hat: f32) -> Reservoir {
         let mut reservoir = Reservoir::from_sample(sample, w, m);
-        reservoir.set_proposal_normal(normal);
+        reservoir.p_hat = p_hat;
         reservoir
     }
 
-    fn resample_pairwise(
-        fresh: &Reservoir,
-        history: &Reservoir,
-        target: &impl TargetEvaluator,
-        incoming: Vec3,
-        history_incoming: Vec3,
-        coin: f32,
-    ) -> Reservoir {
-        let mut canonical = *fresh;
-        canonical.p_hat = target.evaluate(canonical.sample(), incoming).p_hat();
-        let mut previous = *history;
-        previous.p_hat = target.evaluate(previous.sample(), history_incoming).p_hat();
-        let mut builder = ReservoirBuilder::new();
-        builder.merge(pairwise_canonical(canonical, previous), 0.5);
-        builder.merge(pairwise_neighbor(previous, canonical), coin);
-        let selected_incoming = if builder.sample == fresh.sample() { incoming } else { history_incoming };
-        let mut result = builder.finalize_mis(target.evaluate(builder.sample, selected_incoming));
-        result.proposal_normal = canonical.proposal_normal;
-        result
+    #[test]
+    fn pairwise_matches_target_based_equations() {
+        let canonical = source(LightSample::Environment(Vec3::X), 4.0, 2, 3.0);
+        let neighbor = source(LightSample::Environment(Vec3::Y), 5.0, 3, 7.0);
+        let (shifted, correction) = pairwise_neighbor(neighbor, canonical, 11.0, 13.0, 8);
+        assert_close(shifted.w, 154.0 / 13.0);
+        assert_close(correction, 9.0 / 550.0);
+        assert_eq!(shifted.m, 3);
+        assert_eq!(shifted.sample, neighbor.sample());
+        let canonical_mass = pairwise_canonical(canonical, 8, correction);
+        assert_close(canonical_mass.w, 714.0 / 275.0);
+        assert_eq!(canonical_mass.m, 2);
     }
 
     #[test]
-    fn pairwise_identical_support_uses_counts_without_double_normalization() {
+    fn pairwise_coefficients_partition_unity_for_asymmetric_source_targets() {
         let sample = LightSample::Environment(Vec3::X);
-        let target = CosineTarget(Vec3::X);
-        let selected = target.evaluate(sample, Vec3::ONE);
-        let mut initial = ReservoirBuilder::new();
-        initial.update(sample, selected.candidate_weight(0.5), 0.0);
-        let mut canonical = initial.finalize(selected);
-        canonical.set_proposal_normal(Vec3::X);
-
-        let old_selected = target.evaluate(sample, Vec3::splat(10.0));
-        let mut old = ReservoirBuilder::new();
-        for _ in 0..3 {
-            old.update(sample, old_selected.candidate_weight(0.25), 0.0);
+        for canonical_target in [0.125, 3.0, 91.0] {
+            for neighbor_targets in [[0.25, 17.0], [39.0, 0.0625], [3.0, 3.0]] {
+                let canonical = source(sample, 2.0, 2, canonical_target);
+                let mut correction_sum = 0.0;
+                let mut neighbor_alpha_sum = 0.0;
+                for (m, target) in [(3, neighbor_targets[0]), (5, neighbor_targets[1])] {
+                    let neighbor = source(sample, 4.0, m, target);
+                    let (mass, correction) =
+                        pairwise_neighbor(neighbor, canonical, canonical_target, target, 8);
+                    neighbor_alpha_sum += mass.w / (neighbor.w * canonical_target);
+                    correction_sum += correction;
+                }
+                let mass = pairwise_canonical(canonical, 8, correction_sum);
+                let canonical_alpha = mass.w / (canonical.w * canonical_target);
+                assert_close(canonical_alpha + neighbor_alpha_sum, 1.0);
+            }
         }
-        let mut previous = old.finalize(old_selected);
-        previous.set_proposal_normal(Vec3::X);
-        previous.p_hat = selected.p_hat();
+    }
 
+    #[test]
+    fn cross_target_zero_support_preserves_canonical_mass_and_neighbor_count() {
+        let canonical = source(LightSample::Environment(Vec3::X), 2.0, 2, 3.0);
+        let neighbor = source(LightSample::Environment(Vec3::Y), 4.0, 3, 5.0);
+        let (mass, correction) = pairwise_neighbor(neighbor, canonical, 0.0, 0.0, 3);
+        assert_eq!(mass.w, 0.0);
+        assert_eq!(mass.m, 3);
+        assert_close(correction, 3.0 / 5.0);
         let mut builder = ReservoirBuilder::new();
-        builder.merge(pairwise_canonical(canonical, previous), 0.5);
-        builder.merge(pairwise_neighbor(previous, canonical), 0.5);
-        let result = builder.finalize_mis(target.evaluate(builder.sample, Vec3::ONE));
-        assert_close(result.w, 3.5);
-        assert_eq!(result.m, 4);
+        builder.merge(mass, 0.0);
+        builder.merge(pairwise_canonical(canonical, 3, correction), 0.0);
+        let result = builder.finalize_mis(TargetEvaluation { contribution: Vec3::X * 3.0 });
+        assert_eq!(result.sample(), canonical.sample());
+        assert_eq!(result.m, 5);
+        assert_close(result.w, canonical.w);
+
+        // Both zero denominators contribute zero without discarding their M.
+        let empty_selected = source(LightSample::None, 0.0, 4, 0.0);
+        let (mass, correction) =
+            pairwise_neighbor(empty_selected, Reservoir::EMPTY, 0.0, 0.0, 4);
+        assert_eq!(mass.w, 0.0);
+        assert_eq!(mass.m, 4);
+        assert_eq!(correction, 0.0);
     }
 
     #[test]
-    fn pairwise_disjoint_hemispheres_do_not_dilute_fresh_estimate() {
-        for normal in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
-            let fresh = tagged(LightSample::Environment(normal), 2.0, 1, normal);
-            let history = tagged(LightSample::Environment(-normal), 10.0, 99, -normal);
-            let result = resample_pairwise(
-                &fresh, &history, &CosineTarget(normal), Vec3::ONE, Vec3::splat(100.0), 0.0,
-            );
-            assert_eq!(result.sample(), fresh.sample());
-            assert_close(result.w, 2.0);
-            assert_eq!(result.m, 100);
+    fn canonical_only_and_empty_inputs_remain_finite() {
+        let canonical = source(LightSample::Environment(Vec3::X), 2.0, 7, 3.0);
+        let (empty_mass, correction) =
+            pairwise_neighbor(Reservoir::EMPTY, canonical, 0.0, 0.0, 0);
+        let mut builder = ReservoirBuilder::new();
+        builder.merge(empty_mass, 0.0);
+        builder.merge(pairwise_canonical(canonical, 0, correction), 0.0);
+        let result = builder.finalize_mis(TargetEvaluation { contribution: Vec3::ONE });
+        assert_eq!(result.m, 7);
+        assert_close(result.w, canonical.w);
+        let (empty_mass, correction) =
+            pairwise_neighbor(Reservoir::EMPTY, Reservoir::EMPTY, 0.0, 0.0, 0);
+        assert_eq!(empty_mass.w, 0.0);
+        assert_eq!(correction, 0.0);
+        let canonical_mass = pairwise_canonical(Reservoir::EMPTY, 0, correction);
+        assert_eq!(canonical_mass.w, 0.0);
+        assert_eq!(canonical_mass.m, 0);
+    }
+
+    #[test]
+    fn confidence_asymmetry_keeps_defensive_canonical_fraction() {
+        let sample = LightSample::Environment(Vec3::X);
+        for (canonical_m, neighbor_m, expected_w) in [(1, 3, 25.0 / 8.0), (3, 1, 17.0 / 8.0)] {
+            let canonical = source(sample, 2.0, canonical_m, 3.0);
+            let neighbor = source(sample, 4.0, neighbor_m, 3.0);
+            let (mass, correction) =
+                pairwise_neighbor(neighbor, canonical, 3.0, 3.0, neighbor_m);
+            let mut builder = ReservoirBuilder::new();
+            builder.merge(mass, 0.5);
+            builder.merge(pairwise_canonical(canonical, neighbor_m, correction), 0.5);
+            let result = builder.finalize_mis(TargetEvaluation { contribution: Vec3::ONE });
+            assert_close(result.w, expected_w);
+            assert_eq!(result.m, canonical_m + neighbor_m);
+            assert_close(result.w * result.p_hat, builder.w_total);
         }
     }
 
     #[test]
-    fn pairwise_overlap_and_exclusive_support_preserve_expected_rgb() {
-        // Discrete quadrature: X and the diagonal are equally likely at the
-        // current source; Y and the diagonal are equally likely at history.
-        // Source targets are constant on their two nodes, so RIS has W=2 for
-        // any M. Current M=1 and history M=3 make overlap balances 1/4 and 3/4.
-        let diagonal = (Vec3::X + Vec3::Y).normalize();
-        let current_samples = [
-            (LightSample::Environment(Vec3::X), Vec3::new(3.0, 0.0, 0.0)),
-            (LightSample::Environment(diagonal), Vec3::new(0.0, 3.0 / diagonal.x, 0.0)),
-        ];
-        let history_samples = [
-            (LightSample::Environment(Vec3::Y), Vec3::new(0.0, 0.0, 3.0)),
-            current_samples[1],
-        ];
-        let target = CosineTarget(Vec3::X);
+    fn bright_neighbor_rescues_empty_selected_canonical() {
+        let canonical = source(LightSample::None, 0.0, 1, 0.0);
+        let neighbor = source(LightSample::Environment(Vec3::X), 2.0, 3, 13.0);
+        let (mass, correction) = pairwise_neighbor(neighbor, canonical, 13.0, 0.0, 3);
+        let mut builder = ReservoirBuilder::new();
+        builder.merge(mass, 0.5);
+        builder.merge(pairwise_canonical(canonical, 3, correction), 0.5);
+        let selected = TargetEvaluation { contribution: Vec3::new(10.0, 2.0, 1.0) };
+        let result = builder.finalize_mis(selected);
+        assert_eq!(result.sample(), neighbor.sample());
+        assert_eq!(result.m, 4);
+        assert_close(result.w, 9.0 / 8.0);
+    }
+
+    #[test]
+    fn zero_weight_neighbors_keep_counts_and_canonical_correction() {
+        let canonical = source(LightSample::Environment(Vec3::X), 2.0, 1, 3.0);
+        for neighbor in [
+            source(LightSample::None, 0.0, 3, 0.0),
+            source(LightSample::Environment(Vec3::Y), 0.0, 3, 5.0),
+        ] {
+            let cross_target = if neighbor.sample() == LightSample::None { 0.0 } else { 7.0 };
+            let (mass, correction) =
+                pairwise_neighbor(neighbor, canonical, cross_target, 3.0, 3);
+            assert_eq!(mass.m, 3);
+            assert_eq!(mass.w, 0.0);
+            assert_eq!(mass.sample, neighbor.sample());
+            assert_close(correction, 3.0 / 16.0);
+            let mut builder = ReservoirBuilder::new();
+            builder.merge(mass, 0.0);
+            builder.merge(pairwise_canonical(canonical, 3, correction), 0.0);
+            let result = builder.finalize_mis(TargetEvaluation { contribution: Vec3::ONE });
+            assert_eq!(result.m, 4);
+            assert_close(result.w, 7.0 / 8.0);
+        }
+    }
+
+    #[test]
+    fn multiple_neighbors_merge_canonical_once_without_exposure_scaling() {
+        let sample = LightSample::Environment(Vec3::X);
+        let canonical = source(sample, 2.0, 2, 3.0);
+        for neighbor_counts in [&[3_u32][..], &[3, 5][..], &[1, 3, 5][..]] {
+            let total_neighbor_m = neighbor_counts.iter().copied().sum();
+            let mut correction_sum = 0.0;
+            let mut builder = ReservoirBuilder::new();
+            for &m in neighbor_counts {
+                let neighbor = source(sample, 2.0, m, 3.0);
+                let (mass, correction) =
+                    pairwise_neighbor(neighbor, canonical, 3.0, 3.0, total_neighbor_m);
+                builder.merge(mass, 0.5);
+                correction_sum += correction;
+            }
+            builder.merge(pairwise_canonical(canonical, total_neighbor_m, correction_sum), 0.5);
+            let result = builder.finalize_mis(TargetEvaluation { contribution: Vec3::ONE });
+            assert_eq!(result.m, canonical.m + total_neighbor_m);
+            assert_close(builder.w_total, 6.0);
+            assert_close(result.w, 2.0);
+        }
+    }
+
+    // Enumerate actual uniform proposal draws and each weighted reservoir
+    // selection branch, rather than assuming ideal target-distributed samples.
+    fn source_outcomes(target: &DirectionalTarget, m: u32) -> std::vec::Vec<(Reservoir, f32)> {
+        let mut states = std::vec![(ReservoirBuilder::new(), 1.0)];
+        for _ in 0..m {
+            let mut next = std::vec::Vec::new();
+            for (builder, probability) in states {
+                for sample in [LightSample::Environment(Vec3::X), LightSample::Environment(Vec3::Y)] {
+                    let weight = target.evaluate(sample, Vec3::ONE).candidate_weight(0.5);
+                    let total = builder.w_total + weight;
+                    let select_probability = if total > 0.0 { weight / total } else { 0.0 };
+                    for (coin, branch_probability) in [(0.0, select_probability), (1.0, 1.0 - select_probability)] {
+                        if branch_probability > 0.0 {
+                            let mut branch = builder;
+                            branch.update(sample, weight, coin);
+                            next.push((branch, probability * 0.5 * branch_probability));
+                        }
+                    }
+                }
+            }
+            states = next;
+        }
+        states.into_iter().map(|(builder, probability)| {
+            (builder.finalize(target.evaluate(builder.sample, Vec3::ONE)), probability)
+        }).collect()
+    }
+
+    #[test]
+    fn finite_domain_source_ris_and_pairwise_selection_preserve_expected_rgb() {
+        let canonical_target = DirectionalTarget {
+            x: Vec3::new(2.0, 1.0, 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let neighbor_target = DirectionalTarget {
+            x: Vec3::new(0.0, 1.0, 0.0),
+            y: Vec3::new(0.0, 2.0, 3.0),
+        };
         let mut expectation = Vec3::ZERO;
-        for (sample, incoming) in current_samples {
-            let fresh = tagged(sample, 2.0, 1, Vec3::X);
-            for (history_sample, history_incoming) in history_samples {
-                let history = tagged(history_sample, 2.0, 3, Vec3::Y);
-                // All selection probabilities here are multiples of 1/28.
-                for i in 0..28 {
-                    let result = resample_pairwise(
-                        &fresh, &history, &target, incoming, history_incoming, (i as f32 + 0.5) / 28.0,
-                    );
-                    let selected_incoming = if result.sample() == sample {
-                        incoming
-                    } else {
-                        history_incoming
-                    };
-                    expectation += target.evaluate(result.sample(), selected_incoming).contribution
-                        * result.w / 112.0;
+        let mut visible_expectation = Vec3::ZERO;
+        let mut probability_sum = 0.0;
+        for (canonical, canonical_probability) in source_outcomes(&canonical_target, 2) {
+            for (neighbor, neighbor_probability) in source_outcomes(&neighbor_target, 3) {
+                let (neighbor_mass, correction) = pairwise_neighbor(
+                    neighbor,
+                    canonical,
+                    canonical_target.evaluate(neighbor.sample(), Vec3::ONE).p_hat(),
+                    neighbor_target.evaluate(canonical.sample(), Vec3::ONE).p_hat(),
+                    neighbor.m,
+                );
+                let canonical_mass = pairwise_canonical(canonical, neighbor.m, correction);
+                let canonical_probability_given_pair =
+                    canonical_mass.w / (canonical_mass.w + neighbor_mass.w);
+                for (coin, selection_probability) in [
+                    (0.0, canonical_probability_given_pair),
+                    (1.0, 1.0 - canonical_probability_given_pair),
+                ] {
+                    let mut builder = ReservoirBuilder::new();
+                    builder.merge(neighbor_mass, 0.0);
+                    builder.merge(canonical_mass, coin);
+                    let selected = canonical_target.evaluate(builder.sample, Vec3::ONE);
+                    let result = builder.finalize_mis(selected);
+                    assert_eq!(result.m, 5);
+                    assert_close(result.p_hat, selected.p_hat());
+                    assert_close(result.w * result.p_hat, builder.w_total);
+                    assert_close(canonical.p_hat, canonical_target.evaluate(canonical.sample(), Vec3::ONE).p_hat());
+                    assert_close(neighbor.p_hat, neighbor_target.evaluate(neighbor.sample(), Vec3::ONE).p_hat());
+                    let probability = canonical_probability * neighbor_probability * selection_probability;
+                    let radiance = selected.contribution * result.w;
+                    expectation += radiance * probability;
+                    probability_sum += probability;
+                    if result.sample() == LightSample::Environment(Vec3::Y) {
+                        visible_expectation += radiance * probability;
+                    }
                 }
             }
         }
-        assert_rgb_close(expectation, Vec3::new(3.0, 3.0, 0.0));
+        assert_close(probability_sum, 1.0);
+        assert_rgb_close(expectation, canonical_target.x + canonical_target.y);
+        assert_rgb_close(visible_expectation, canonical_target.y);
     }
 
     #[test]
-    fn pairwise_black_fresh_sample_can_select_illuminated_history() {
-        let fresh = tagged(LightSample::None, 0.0, 1, Vec3::X);
-        let history = tagged(LightSample::Environment(Vec3::X), 2.0, 3, Vec3::X);
-        let result = resample_pairwise(
-            &fresh, &history, &CosineTarget(Vec3::X), Vec3::ZERO, Vec3::new(10.0, 2.0, 1.0), 0.75,
-        );
-        assert_eq!(result.sample(), history.sample());
-        assert_close(result.w, 1.5);
-        assert_eq!(result.m, 4);
-    }
-
-    #[test]
-    fn pairwise_zero_weight_history_still_participates_in_balance() {
-        let fresh = tagged(LightSample::Environment(Vec3::X), 2.0, 1, Vec3::X);
-        let history = tagged(LightSample::None, 0.0, 3, Vec3::X);
-        let result = resample_pairwise(
-            &fresh, &history, &CosineTarget(Vec3::X), Vec3::ONE, Vec3::ZERO, 0.0,
-        );
-        assert_eq!(result.sample(), fresh.sample());
-        assert_close(result.w, 0.5);
-        assert_eq!(result.m, 4);
-    }
-
-    #[test]
-    fn pairwise_missing_history_support_preserves_fresh_estimate() {
-        let fresh = tagged(LightSample::Environment(Vec3::X), 2.0, 1, Vec3::X);
-        for history in [
-            Reservoir::EMPTY,
-            Reservoir::from_sample(LightSample::Environment(Vec3::Y), 10.0, 99),
-        ] {
-            let result = resample_pairwise(
-                &fresh, &history, &CosineTarget(Vec3::X), Vec3::ONE, Vec3::ONE, 0.0,
-            );
-            assert_eq!(result.sample(), fresh.sample());
-            assert_close(result.w, 2.0);
-            assert_eq!(result.m, fresh.m);
-        }
+    fn history_cap_remains_absolute_twenty_without_rescaling_weight() {
+        let mut reservoir = source(LightSample::Environment(Vec3::X), 7.0, 99, 3.0);
+        reservoir.cap_m();
+        assert_eq!(reservoir.m, 20);
+        assert_eq!(reservoir.w, 7.0);
+        assert_eq!(reservoir.p_hat, 3.0);
     }
 
 
@@ -527,72 +558,8 @@ mod tests {
         assert_eq!(reservoir.w, 0.0);
         assert_eq!(reservoir.sample(), LightSample::None);
         assert_eq!(selected.contribution * reservoir.w, Vec3::ZERO);
-        let shifted = Reservoir::EMPTY.shift_environment(&black, Vec3::ONE);
-        assert_eq!(shifted.w, 0.0);
-        assert_eq!(shifted.m, 0);
     }
 
-    #[test]
-    fn environment_identity_shift_uses_destination_target() {
-        let source_target = DirectionalTarget { x: Vec3::ONE, y: Vec3::ONE };
-        let source_builder = two_candidates(&source_target, 0.9);
-        let source = source_builder.finalize(source_target.evaluate(source_builder.sample, Vec3::ONE));
-        let destination = DirectionalTarget { x: Vec3::new(2.0, 3.0, 4.0), y: Vec3::ONE };
-        let shifted = source.shift_environment(&destination, Vec3::ONE);
-        assert_eq!(shifted.sample, source.sample());
-        assert_eq!(shifted.m, source.m);
-        assert_close(shifted.w, 9.0 * source.w * source.m as f32);
-        let mut builder = ReservoirBuilder::new();
-        builder.merge(shifted, 0.0);
-        let selected = destination.evaluate(builder.sample, Vec3::ONE);
-        let result = builder.finalize(selected);
-        assert_close(result.w, source.w);
-        assert_rgb_close(selected.contribution * result.w, destination.x * source.w);
-    }
-
-    #[test]
-    fn destination_without_support_preserves_count_with_zero_mass() {
-        let source_target = DirectionalTarget { x: Vec3::ONE, y: Vec3::ONE };
-        let source_builder = two_candidates(&source_target, 0.9);
-        let source = source_builder.finalize(source_target.evaluate(source_builder.sample, Vec3::ONE));
-        let destination = DirectionalTarget { x: Vec3::ZERO, y: Vec3::ONE };
-        let shifted = source.shift_environment(&destination, Vec3::ONE);
-        assert_eq!(shifted.w, 0.0);
-        assert_eq!(shifted.m, 2);
-        let mut builder = ReservoirBuilder::new();
-        builder.merge(shifted, 0.0);
-        let selected = destination.evaluate(builder.sample, Vec3::ONE);
-        let result = builder.finalize(selected);
-        assert_eq!(result.m, 2);
-        assert_eq!(result.w, 0.0);
-        assert_eq!(selected.contribution * result.w, Vec3::ZERO);
-        let y = LightSample::Environment(Vec3::Y);
-        builder.update(y, destination.evaluate(y, Vec3::ONE).candidate_weight(0.5), 0.0);
-        let selected = destination.evaluate(builder.sample, Vec3::ONE);
-        let result = builder.finalize(selected);
-        assert_eq!(result.m, 3);
-        assert_close(result.w, 2.0 / 3.0);
-        assert_rgb_close(selected.contribution * result.w, Vec3::splat(2.0 / 3.0));
-    }
-
-    #[test]
-    fn merge_uses_shifted_mass_and_represented_count() {
-        let target = DirectionalTarget { x: Vec3::ONE, y: Vec3::splat(2.0) };
-        let source_builder = two_candidates(&target, 0.9);
-        let source = source_builder.finalize(target.evaluate(source_builder.sample, Vec3::ONE));
-        let shifted = source.shift_environment(&target, Vec3::ONE);
-        let mut builder = ReservoirBuilder::new();
-        builder.merge(shifted, 0.0);
-        let y = LightSample::Environment(Vec3::Y);
-        builder.update(y, target.evaluate(y, Vec3::ONE).candidate_weight(0.5), 0.0);
-        assert_eq!(builder.sample, y);
-        assert_eq!(builder.m, 3);
-        assert_close(builder.w_total, 36.0);
-        let selected = target.evaluate(builder.sample, Vec3::ONE);
-        let result = builder.finalize(selected);
-        assert_close(result.w, 2.0);
-        assert_rgb_close(selected.contribution * result.w, Vec3::splat(4.0));
-    }
 
     #[test]
     fn conditional_weighted_selection_matches_candidate_mc() {
