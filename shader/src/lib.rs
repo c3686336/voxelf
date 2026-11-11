@@ -8,6 +8,8 @@ extern crate std;
 pub mod brdf;
 pub mod color;
 pub mod integrator;
+pub mod kernels;
+pub mod motion;
 pub mod rng;
 pub mod svodag;
 pub mod tonemap;
@@ -88,7 +90,7 @@ pub struct CameraData {
     pub direction: Vec4,
     pub up: Vec4,
     pub right: Vec4,
-    /// Aspect ratio, physical framebuffer width and height, reserved.
+    /// Aspect ratio, physical framebuffer width and height, previous-camera availability (0 or 1).
     pub viewport: Vec4,
 }
 
@@ -419,6 +421,65 @@ pub fn main_vs(
     *uv_output = uv;
 }
 
+fn primary_hit(
+    uv: Vec2,
+    camera: &CameraData,
+    constants: &RenderParams,
+    svodag: SvodagView,
+) -> (Hit, Vec3) {
+    let camera_origin = vec4_to_vec3(camera.origin);
+    let camera_direction = vec4_to_vec3(camera.direction);
+    let camera_up = vec4_to_vec3(camera.up);
+    let camera_right = vec4_to_vec3(camera.right);
+    let film_width = 2.0 * camera.viewport.x;
+    let film_height = 2.0;
+    let film_distance = 1.0;
+    let x = uv - vec2(0.5, 0.5);
+    let film_point: Vec3 = camera_direction * film_distance
+        + x.x * camera_right * film_width
+        + x.y * camera_up * film_height;
+    let ray_direction = film_point.normalize();
+    let hit = trace(
+        camera_origin,
+        ray_direction,
+        constants.max_depth,
+        svodag,
+        constants.root_index,
+    );
+    (hit, ray_direction)
+}
+
+#[unsafe(no_mangle)]
+#[spirv(fragment)]
+pub fn main_fs_temporal(
+    #[spirv(location = 0)] uv: Vec2,
+    #[spirv(frag_coord)] frag_coord: Vec4,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] svodag_buffer: &[u32],
+    #[spirv(descriptor_set = 0, binding = 1)] environment: &Image2d,
+    #[spirv(descriptor_set = 0, binding = 2)] environment_sampler: &Sampler,
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 0)] camera: &[CameraData],
+    #[spirv(uniform, descriptor_set = 1, binding = 1)] constants: &RenderParams,
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 2)] previous_reservoirs: &[Reservoir],
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 3)] temporal_reservoirs: &mut [Reservoir],
+) {
+    let svodag = SvodagView::from_slice(svodag_buffer);
+    let previous_camera = camera[1];
+    let camera = camera[0];
+    let pixel = uvec2(frag_coord.x as u32, frag_coord.y as u32);
+    let (hit, ray_direction) = primary_hit(uv, &camera, constants, svodag);
+    let reservoir = if hit.found && constants.renderer == RendererMode::RestirDI {
+        let motion = motion::camera_motion(hit.position, vec2(frag_coord.x, frag_coord.y), &camera, &previous_camera);
+        kernels::temporal(
+            hit, -ray_direction, pixel, motion, &camera, constants, svodag,
+            environment, environment_sampler, previous_reservoirs,
+        )
+    } else {
+        Reservoir::EMPTY
+    };
+    let pixel_index = pixel.y * camera.viewport.y as u32 + pixel.x;
+    temporal_reservoirs[pixel_index as usize] = reservoir;
+}
+
 #[unsafe(no_mangle)]
 #[spirv(fragment)]
 pub fn main_fs(
@@ -430,47 +491,35 @@ pub fn main_fs(
     #[spirv(descriptor_set = 0, binding = 2)] environment_sampler: &Sampler,
     #[spirv(storage_buffer, descriptor_set = 1, binding = 0)] camera: &[CameraData],
     #[spirv(uniform, descriptor_set = 1, binding = 1)] constants: &RenderParams,
-    #[spirv(storage_buffer, descriptor_set = 1, binding = 2)] _previous_reservoirs: &[Reservoir],
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 2)] temporal_reservoirs: &[Reservoir],
     #[spirv(storage_buffer, descriptor_set = 1, binding = 3)] current_reservoirs: &mut [Reservoir],
 ) {
     let svodag = SvodagView::from_slice(svodag_buffer);
+    let previous_camera = camera[1];
     let camera = camera[0];
 
-    let camera_origin = vec4_to_vec3(camera.origin);
-    let camera_direction = vec4_to_vec3(camera.direction);
-    let camera_up = vec4_to_vec3(camera.up);
-    let camera_right = vec4_to_vec3(camera.right);
-
-    let film_width = 2.0 * camera.viewport.x;
-    let film_height = 2.0;
-    let film_distance = 1.0;
-
-    let x = uv - vec2(0.5, 0.5);
-    let film_point: Vec3 = camera_direction * film_distance
-        + x.x * camera_right * film_width
-        + x.y * camera_up * film_height;
-    let ray_direction = film_point.normalize();
+    let (hit, ray_direction) = primary_hit(uv, &camera, constants, svodag);
     let pixel = uvec2(frag_coord.x as u32, frag_coord.y as u32);
 
-    let hit = trace(
-        camera_origin,
-        ray_direction,
-        constants.max_depth,
-        svodag,
-        constants.root_index,
-    );
     let mut reservoir = Reservoir::EMPTY;
     let radiance = if hit.found {
-        integrator::shade(
-            hit,
-            -ray_direction,
-            pixel,
-            constants,
-            svodag,
-            environment,
-            environment_sampler,
-            &mut reservoir,
-        )
+        match constants.renderer {
+            RendererMode::Reference => integrator::reference(
+                hit, -ray_direction, pixel, constants, svodag, environment, environment_sampler,
+            ),
+            RendererMode::Albedo => vec3(constants.albedo_r, constants.albedo_g, constants.albedo_b),
+            RendererMode::RestirDI => {
+                let motion = motion::camera_motion(hit.position, vec2(frag_coord.x, frag_coord.y), &camera, &previous_camera);
+                reservoir = kernels::spatial(
+                    hit, -ray_direction, pixel, motion, &camera, constants, svodag,
+                    environment, environment_sampler, temporal_reservoirs,
+                );
+                integrator::shade_reservoir(
+                    hit, -ray_direction, constants, svodag, environment,
+                    environment_sampler, reservoir,
+                )
+            }
+        }
     } else {
         integrator::environment_radiance(environment, environment_sampler, ray_direction)
     };

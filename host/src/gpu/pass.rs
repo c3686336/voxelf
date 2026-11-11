@@ -6,14 +6,20 @@ use wgpu::util::DeviceExt;
 
 const RESERVOIR_STRIDE: u64 = std::mem::size_of::<shader::reservoir::Reservoir>() as u64;
 
+type CameraData = [[f32; 4]; 5];
+
 pub(super) struct RaymarchPass {
     pipeline: wgpu::RenderPipeline,
+    temporal_pipeline: wgpu::RenderPipeline,
     scene_layout: wgpu::BindGroupLayout,
     scene_bind_group: wgpu::BindGroup,
     frame_layout: wgpu::BindGroupLayout,
     history: Option<ReservoirHistory>,
     extent: [u32; 2],
+    renderer: shader::RendererMode,
     camera_buffer: wgpu::Buffer,
+    current_camera: Option<CameraData>,
+    previous_camera: Option<CameraData>,
     constants_buffer: wgpu::Buffer,
     vertex_buffer: wgpu::Buffer,
 }
@@ -21,7 +27,6 @@ pub(super) struct RaymarchPass {
 struct ReservoirHistory {
     _buffers: [wgpu::Buffer; 2],
     bind_groups: [wgpu::BindGroup; 2],
-    next_write: usize,
 }
 
 impl RaymarchPass {
@@ -82,7 +87,7 @@ impl RaymarchPass {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(80),
+                        min_binding_size: NonZeroU64::new(160),
                     },
                     count: None,
                 },
@@ -123,8 +128,8 @@ impl RaymarchPass {
             bind_group_layouts: &[&scene_layout, &frame_layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Raymarch pipeline"),
+        let create_pipeline = |entry_point: &str, write_mask| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(entry_point),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -141,21 +146,25 @@ impl RaymarchPass {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("main_fs"),
+                entry_point: Some(entry_point),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask,
                 })],
             }),
             multiview: None,
             cache: None,
         });
+        let temporal_pipeline = create_pipeline("main_fs_temporal", wgpu::ColorWrites::empty());
+        let pipeline = create_pipeline("main_fs", wgpu::ColorWrites::ALL);
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Camera basis"),
-            size: 80,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            size: 160,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let constants_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -185,12 +194,16 @@ impl RaymarchPass {
         }
         Ok(Self {
             pipeline,
+            temporal_pipeline,
             scene_layout,
             scene_bind_group,
             frame_layout,
             history,
             extent,
+            renderer: shader::RendererMode::Reference,
             camera_buffer,
+            current_camera: None,
+            previous_camera: None,
             constants_buffer,
             vertex_buffer,
         })
@@ -236,7 +249,7 @@ impl RaymarchPass {
     ) -> ReservoirHistory {
         let buffers: [wgpu::Buffer; 2] = std::array::from_fn(|index| {
             context.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(if index == 0 { "Reservoir A" } else { "Reservoir B" }),
+                label: Some(if index == 0 { "Temporal reservoirs" } else { "Final reservoirs" }),
                 size: bytes,
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_SRC
@@ -246,7 +259,7 @@ impl RaymarchPass {
         });
         let bind_groups = std::array::from_fn(|current| {
             context.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Frame bindings"),
+                label: Some(if current == 0 { "Temporal frame bindings" } else { "Spatial frame bindings" }),
                 layout,
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -271,7 +284,6 @@ impl RaymarchPass {
         ReservoirHistory {
             _buffers: buffers,
             bind_groups,
-            next_write: 0,
         }
     }
 
@@ -288,13 +300,8 @@ impl RaymarchPass {
             bytes,
         ));
         self.extent = extent;
+        self.previous_camera = None;
         Ok(())
-    }
-
-    pub fn advance_submitted_frame(&mut self) {
-        if let Some(history) = &mut self.history {
-            history.next_write = 1 - history.next_write;
-        }
     }
 
     fn scene_bind_group(
@@ -329,34 +336,51 @@ impl RaymarchPass {
     }
 
     pub fn write_frame(
-        &self,
+        &mut self,
         context: &GpuContext,
         camera: CameraView,
         constants: shader::RenderParams,
     ) {
+        self.renderer = constants.renderer;
         let extend = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
-        let camera = [
+        self.current_camera = Some([
             extend(camera.origin),
             extend(camera.direction),
             extend(camera.up),
             extend(camera.right),
-            [
-                self.extent[0] as f32 / self.extent[1] as f32,
-                self.extent[0] as f32,
-                self.extent[1] as f32,
-                0.0,
-            ],
-        ];
-        context
-            .queue
-            .write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&camera));
+            [0.0; 4],
+        ]);
+        self.write_cameras(context);
         context
             .queue
             .write_buffer(&self.constants_buffer, 0, bytemuck::bytes_of(&constants));
     }
 
-    /// Captures have fixed camera/material settings; only their independent seed changes.
-    pub fn write_seed(&self, context: &GpuContext, seed: u32) {
+    fn write_cameras(&mut self, context: &GpuContext) {
+        let Some(current) = self.current_camera.as_mut() else {
+            return;
+        };
+        current[4] = [
+            self.extent[0] as f32 / self.extent[1] as f32,
+            self.extent[0] as f32,
+            self.extent[1] as f32,
+            if self.previous_camera.is_some() { 1.0 } else { 0.0 },
+        ];
+        let cameras = [*current, self.previous_camera.unwrap_or(*current)];
+        context.queue.write_buffer(
+            &self.camera_buffer,
+            0,
+            bytemuck::cast_slice(&cameras),
+        );
+    }
+
+    pub fn frame_submitted(&mut self) {
+        self.previous_camera = self.current_camera;
+    }
+
+    /// Captures have fixed camera/material settings; only their frame seed changes.
+    pub fn write_seed(&mut self, context: &GpuContext, seed: u32) {
+        self.write_cameras(context);
         context.queue.write_buffer(
             &self.constants_buffer,
             std::mem::offset_of!(shader::RenderParams, seed) as u64,
@@ -370,8 +394,37 @@ impl RaymarchPass {
         target: &wgpu::TextureView,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
+        let history = self.history.as_ref().expect("Cannot draw a zero-sized reservoir extent");
+        let restir = self.renderer == shader::RendererMode::RestirDI;
+        if restir {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ReSTIR temporal"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Discard,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: timestamps.as_ref().map(|writes| wgpu::RenderPassTimestampWrites {
+                    query_set: writes.query_set,
+                    beginning_of_pass_write_index: writes.beginning_of_pass_write_index,
+                    end_of_pass_write_index: None,
+                }),
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.temporal_pipeline);
+            pass.set_bind_group(0, &self.scene_bind_group, &[]);
+            pass.set_bind_group(1, &history.bind_groups[0], &[]);
+            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            pass.draw(0..3, 0..1);
+        }
+        // Ending the temporal render pass makes all reservoir writes visible to
+        // the spatial pass through wgpu's storage-buffer hazard tracking.
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Raymarch"),
+            label: Some("Raymarch spatial and display"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 resolve_target: None,
@@ -381,13 +434,17 @@ impl RaymarchPass {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: timestamps,
+            timestamp_writes: timestamps.map(|mut writes| {
+                if restir {
+                    writes.beginning_of_pass_write_index = None;
+                }
+                writes
+            }),
             occlusion_query_set: None,
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.scene_bind_group, &[]);
-        let history = self.history.as_ref().expect("Cannot draw a zero-sized reservoir extent");
-        pass.set_bind_group(1, &history.bind_groups[history.next_write], &[]);
+        pass.set_bind_group(1, &history.bind_groups[1], &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.draw(0..3, 0..1);
     }

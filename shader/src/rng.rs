@@ -7,7 +7,8 @@ use spirv_std::glam::{UVec2, Vec2, uvec2, vec2};
 #[derive(Clone, Copy)]
 pub enum RngStream {
     SamplePicking = 0,
-    SampleMerging = 1
+    SampleMerging = 1,
+    TemporalReuse = 2,
 }
 
 #[inline]

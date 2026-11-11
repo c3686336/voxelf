@@ -291,6 +291,7 @@ impl WgpuRenderer {
                 .into_iter()
                 .chain(std::iter::once(encoder.finish())),
         );
+        state.raymarch.frame_submitted();
         if let Some(timing) = &state.timing {
             let sender = timing.sender.clone();
             timing
@@ -307,7 +308,6 @@ impl WgpuRenderer {
             .context
             .device
             .poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
-        state.raymarch.advance_submitted_frame();
         self.seed = self.seed.wrapping_add(1);
         for id in &output.textures_delta.free {
             state.egui_renderer.free_texture(id);

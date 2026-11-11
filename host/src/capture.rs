@@ -16,7 +16,7 @@ use image::{
 pub trait CaptureBackend {
     fn extent(&self) -> [u32; 2];
 
-    /// Fill every pixel using the supplied independent frame seed.
+    /// Fill every pixel using the supplied frame seed; backends may retain history.
     /// The buffer has exactly `extent()[0] * extent()[1]` pixels.
     fn render_frame(&mut self, seed: u32, pixels: &mut [[f32; 3]]) -> Result<()>;
 }
@@ -94,8 +94,8 @@ impl RadianceImage {
     }
 }
 
-/// Average `frames` independently seeded frames in linear space using f64 sums.
-/// Seeds are `seed + frame_index`, wrapping at `u32::MAX`; zero frames is an error.
+/// Average `frames` consecutively seeded frames in linear space using f64 sums.
+/// Seeds wrap at `u32::MAX`; zero frames is an error. Backend history is not reset.
 pub fn capture<B: CaptureBackend + ?Sized>(
     backend: &mut B,
     frames: u32,

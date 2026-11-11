@@ -43,9 +43,9 @@ initial reservoir importance resampling (RIS) over =samples_per_pixel=
 cosine-weighted candidate directions and traces one shadow ray for the selected
 sample. The window advances a wrapping seed after each completed frame;
 increasing =Samples per pixel= increases Monte Carlo samples in reference mode
-or candidate proposals =M= in =ReSTIR DI= mode. Neither renderer accumulates
-radiance or merges reservoirs across frames. This is single-bounce environment
-lighting, not indirect global illumination.
+or candidate proposals =M= in =ReSTIR DI= mode. ReSTIR DI also merges compatible
+reservoir history across frames; neither renderer accumulates radiance. This is
+single-bounce environment lighting, not indirect global illumination.
 
 Sampling uses =shader::rng::sample_2d= and =shader::rng::sample= with
 [[https://github.com/DEShawResearch/random123][Random123's Threefry2x32-20]].
@@ -57,12 +57,11 @@ require advancing mutable RNG state. Because =RngStream::SamplePicking= is =0=,
 =Reference= and =ReSTIR DI= generate identical candidate hemisphere directions
 for a given pixel and seed and share the same unbiased expected direct radiance;
 =ReSTIR DI= draws reservoir selection thresholds from =RngStream::SampleMerging=
-(=1=). At =samples_per_pixel = 1=, =ReSTIR DI= reduces to the exact same
-single-sample estimator as =Reference=. At =samples_per_pixel > 1=, =ReSTIR DI=
+(=1=) and temporal merge thresholds from =RngStream::TemporalReuse= (=2=).
+Without compatible history, =samples_per_pixel = 1= reduces to the same
+single-sample estimator as =Reference=. At =samples_per_pixel > 1=, initial RIS
 evaluates all =M= unoccluded candidates and traces one visibility ray for the
-chosen sample instead of one per candidate (when visibility and normalized RGB
-chromaticity are constant across a pixel's candidates, the conditional RIS
-estimator also matches the candidate Monte Carlo average).
+final selected sample instead of one per candidate.
 
 Target evaluation is shared through =shader::reservoir::TargetEvaluator= and its
 shading-point implementation =shader::integrator::ShadingPoint=. =ShadingPoint=
@@ -75,43 +74,96 @@ stores the unoccluded solid-angle RGB contribution
 =p_hat= as the sum of its RGB channels (=contribution.element_sum()=), without
 shadow visibility. =TargetEvaluation::candidate_weight(q)= returns =p_hat / q=
 (or =0.0= when =q <= 0.0= or =p_hat <= 0.0=), and zero-weight candidates still
-count toward the proposal count =m=. =ReservoirBuilder::finalize(&target, incoming)=
-computes the resampling normalization weight =w = w_total / (m as f32 * p_hat(selected))=
-and returns both the finalized =Reservoir= and the selected =TargetEvaluation=
-so shading reuses the selected RGB contribution without re-evaluating the BRDF,
-then applies the single shadow visibility test to =finalized.w * selected.contribution=.
+count toward the proposal count =m=. =ReservoirBuilder::finalize(&target, incoming)= computes the resampling
+normalization weight =w = w_total / (m as f32 * p_hat(selected))= and returns
+both the finalized =Reservoir= and the selected =TargetEvaluation= for callers
+within a kernel. Because candidate generation and final shading run in separate
+passes, =integrator::shade_reservoir= re-evaluates the selected sample's
+unoccluded RGB contribution in the final pass and traces the single shadow
+visibility ray before returning =reservoir.w * selected.contribution=.
 
 For distant environment lighting, =Reservoir::shift_environment(&destination, incoming)=
 provides the identity direction shift (solid-angle Jacobian =J = 1=) to a
 destination =TargetEvaluator=, re-evaluating destination =p_hat= and returning
 a =ShiftedReservoir= with merge weight =destination_p_hat * self.w * self.m as f32=
-(or zero outside destination support). This is a directional shift-weight
-helper only, not a complete unbiased spatiotemporal reuse policy: source and
-destination proposal-support checks, MIS normalization, disocclusion rejection,
-reprojection, and neighbor selection are not implemented.
+(or zero outside destination support). This helper alone does not implement
+proposal-support checks, MIS normalization, reprojection, or neighbor selection.
+The temporal kernel conservatively requires identical voxel-face proposal
+hemispheres; it does not implement general cross-hemisphere reuse or spatial MIS.
 
-=RaymarchPass= maintains two window-sized ping-pong storage buffers of
-=shader::reservoir::Reservoir= values and two frame bind groups with reversed
-buffer bindings. =Reservoir= is a 32-byte =#[repr(C)]= =Pod=/=Zeroable= record
+=shader::kernels::temporal= and =shader::kernels::spatial= in
+=shader/src/kernels.rs= are the editing points for temporal and spatial reuse.
+Each function receives the surface =Hit=, view vector, pixel coordinates,
+=MotionVector=, =CameraData=, =RenderParams=, =SvodagView=, environment texture and
+sampler, and a read-only input =Reservoir= slice. The fragment entry points
+(=main_fs_temporal= and =main_fs=, sharing =main_vs=) own the output buffer writes
+so neighbor reads in =spatial= are never in-place.
+
+=kernels::temporal= generates initial RIS and merges the reprojected history
+reservoir only when its recorded proposal normal exactly matches the current
+axis-aligned voxel-face normal. Projection is checked before integer conversion
+and buffer access. History radiance is sampled in the history sample's direction;
+after merging, final normalization samples the newly selected direction, even
+when all fresh candidates had zero weight. Compatible zero-weight history still
+counts toward =m=; incompatible history contributes neither weight nor count.
+Front-facing hits tag their output proposal hemisphere even when the selection
+is empty. =kernels::spatial= currently preserves this temporal reservoir unchanged.
+Visibility is evaluated at the current surface only, after reuse; no cached
+visibility or general disocclusion test is used.
+
+=shader::motion::camera_motion= computes =MotionVector { delta: Vec2, valid: bool }=
+from the static world-space hit and current physical pixel center =frag_coord.xy=
+(=pixel.as_vec2() + Vec2::splat(0.5)=) using the 160-byte camera storage buffer
+(descriptor set 1, binding 0), which stores two 80-byte =CameraData= records:
+current camera at =camera[0]= (=viewport.w = 1.0= when history exists, =0.0=
+otherwise) and last submitted camera at =camera[1]=. =delta= is
+=previous_pixel_center - current_pixel_center= in physical framebuffer pixels
+(=+x= right, =+y= down), not UV units or forward motion. =valid= is =false= (with
+=delta = Vec2::ZERO=) when no previous camera exists, or when the hit is behind
+or outside the previous camera frustum; it checks only static camera
+projection with orthonormal camera bases, not object motion, visibility, or
+disocclusion. =RaymarchPass::frame_submitted()= advances =camera[1]= only after
+=Queue::submit= (recording or dropping an unsubmitted frame leaves history
+unchanged, and capture =write_seed= refreshes the two-camera upload each
+frame):
+
+#+begin_src rust
+use spirv_std::glam::UVec2;
+let extent = UVec2::new(camera.viewport.y as u32, camera.viewport.z as u32);
+
+if let Some(previous_pixel) = motion.previous_pixel(pixel, extent) {
+    // Load history at previous_pixel, then check its proposal hemisphere.
+}
+#+end_src
+
+=RaymarchPass= maintains two window-sized storage buffers of
+=shader::reservoir::Reservoir= values with fixed roles rather than per-frame
+ping-pong state. =Reservoir= is a 32-byte =#[repr(C)]= =Pod=/=Zeroable= record
 (=direction: [f32; 3]=, =w: f32=, =m: u32=, =sample_kind: u32= with =0= empty
-and =1= environment, and =padding: [u32; 2]=), so the buffer pair costs
-64 bytes/pixel (=2 * width * height * 32= bytes total). In descriptor set 1,
-binding 2 exposes the previous frame's reservoir buffer read-only
-(=_previous_reservoirs=) and binding 3 exposes the current frame's buffer
-read-write (=current_reservoirs=). Every fragment writes
-=current_reservoirs[pixel.y * width + pixel.x]= before the linear-capture or
-display return paths: =ReSTIR DI= surface hits store the finalized reservoir
-(with unoccluded =w=, prior to shadow ray visibility), whereas sky misses,
-=Reference=, and =Albedo= modes write =Reservoir::EMPTY=. Both interactive
-rendering and headless captures swap the ping-pong index after each submitted
-frame. Changing to a new nonzero physical extent validates device texture,
-storage-binding, buffer-size, and =1 << 24= viewport / =u32::MAX= pixel-index
-limits, reallocates both buffers, and clears history via zero initialization;
-unchanged or zero (minimized) extents preserve existing allocations and skip
-zero-extent draws. While reservoir output and ping-pong swapping are active,
-=_previous_reservoirs= is bound but not yet read or merged by the shader, so
-frame outputs remain independent of prior frames and deterministic for a given
-seed.
+and =1= environment, =proposal_normal: u32= encoding the six signed axis normals
+with zero meaning unavailable, and =padding: u32=). The buffer pair still costs
+64 bytes/pixel (=2 * width * height * 32= bytes total). In =ReSTIR DI= mode,
+each frame records two distinct render passes in the same command encoder and
+submission:
+1. =main_fs_temporal= binds the previous frame's final reservoirs from buffer 1
+   read-only (descriptor set 1, binding 2) and writes this frame's intermediate temporal
+   reservoirs to buffer 0 (binding 3), with color writes disabled and attachment
+   contents discarded.
+2. Ending the temporal render pass lets =wgpu= synchronize buffer 0 storage
+   writes before the second pass reads them, without extra submissions or CPU
+   waits. =main_fs= then reads =temporal_reservoirs= from buffer 0 (binding 2),
+   runs =kernels::spatial= and =integrator::shade_reservoir=, stores the final
+   color attachment, and writes the resulting unoccluded reservoir to buffer 1
+   (binding 3) for the next frame.
+=Reference= and =Albedo= modes skip the temporal pass and run only =main_fs=.
+Sky misses and non-ReSTIR modes write =Reservoir::EMPTY= to the output reservoir
+buffer, and GPU timestamp queries span from the start of the temporal pass to
+the end of the spatial pass (or the single pass in other modes). Changing to a
+new nonzero physical extent validates device texture, storage-binding,
+buffer-size, and =1 << 24= viewport / =u32::MAX= pixel-index limits, reallocates
+both buffers, clears reservoir history via zero initialization, and invalidates
+the previous camera; unchanged or zero (minimized) extents preserve existing
+allocations and camera history while skipping zero-extent draws.
 
 The interactive display uses Reinhard tone mapping and sRGB encoding.
 The fragment entry point owns display policy: albedo hits bypass tone mapping,
@@ -142,11 +194,13 @@ not their rendering loops.
 
 Captures contain top-to-bottom, row-major linear RGB radiance. The wgpu backend
 uses one RGBA32F offscreen target and a reusable, row-aligned readback buffer.
-Frames use deterministic seeds =seed + frame_index= (wrapping at =u32::MAX=), and are averaged
-in linear space with f64 sums before conversion to f32. Repeating identical
-settings and seeds is deterministic on the same device; pixel-exact results can
-vary across GPU drivers. Frame count must be nonzero; samples per pixel must be
-within 1–1024.
+Frames use deterministic seeds =seed + frame_index= (wrapping at =u32::MAX=), and
+are averaged in linear space with f64 sums before conversion to f32. ReSTIR
+frames retain reservoir history and are correlated; repeating a seed on an
+already-used backend does not reset that history. Replaying identical settings
+and the full seed sequence on fresh backends is deterministic on the same device;
+pixel-exact results can vary across GPU drivers. Frame count must be nonzero;
+samples per pixel must be within 1–1024.
 
 Storage has one format: lossless RGB32F OpenEXR, without tone mapping, sRGB
 encoding, or half-float/RGBE quantization. =RadianceImage::save= and =load= always

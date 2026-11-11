@@ -6,7 +6,7 @@ use spirv_std::Sampler;
 use spirv_std::num_traits::Float;
 
 use crate::reservoir::{LightSample, Reservoir, ReservoirBuilder, TargetEvaluation, TargetEvaluator};
-use crate::{Hit, RenderParams, RendererMode, SvodagView, brdf, rng, trace};
+use crate::{Hit, RenderParams, SvodagView, brdf, rng, trace};
 
 #[derive(Clone, Copy)]
 pub struct ShadingPoint {
@@ -73,27 +73,7 @@ pub fn environment_radiance(environment: &Image2d, sampler: &Sampler, direction:
     vec3(value.x, value.y, value.z).max(Vec3::ZERO)
 }
 
-/// Select an integrator independently of intersection and display conversion.
-/// `pixel` is the zero-based framebuffer coordinate, independent of film UV.
-pub fn shade(
-    hit: Hit,
-    view: Vec3,
-    pixel: UVec2,
-    constants: &RenderParams,
-    svodag: SvodagView,
-    environment: &Image2d,
-    sampler: &Sampler,
-    reservoir: &mut Reservoir,
-) -> Vec3 {
-    *reservoir = Reservoir::EMPTY;
-    match constants.renderer {
-        RendererMode::Reference => reference(hit, view, pixel, constants, svodag, environment, sampler),
-        RendererMode::Albedo => vec3(constants.albedo_r, constants.albedo_g, constants.albedo_b),
-        RendererMode::RestirDI => restir_di(hit, view, pixel, constants, svodag, environment, sampler, reservoir),
-    }
-}
-
-fn reference(
+pub fn reference(
     hit: Hit,
     view: Vec3,
     pixel: UVec2,
@@ -136,21 +116,18 @@ fn reference(
     radiance / samples as f32
 }
 
-fn restir_di(
+pub fn initial_reservoir(
     hit: Hit,
     view: Vec3,
     pixel: UVec2,
     constants: &RenderParams,
-    svodag: SvodagView,
     environment: &Image2d,
     sampler: &Sampler,
-    reservoir: &mut Reservoir,
-) -> Vec3 {
+) -> ReservoirBuilder {
     let albedo = vec3(constants.albedo_r, constants.albedo_g, constants.albedo_b);
     let target = ShadingPoint::new(
         hit.normal, view, albedo, constants.metallic, constants.roughness,
     );
-    let epsilon = (-(constants.max_depth.min(23) as f32)).exp2() * 0.001;
     let samples = constants.samples_per_pixel.max(1);
     let mut reservoir_builder = ReservoirBuilder::new();
     for sample_index in 0..samples {
@@ -163,13 +140,29 @@ fn restir_di(
         reservoir_builder.update(sample, target.evaluate(sample, incoming).candidate_weight(pdf), coin);
     }
 
-    let incoming = match reservoir_builder.sample {
+    reservoir_builder
+}
+
+pub fn shade_reservoir(
+    hit: Hit,
+    view: Vec3,
+    constants: &RenderParams,
+    svodag: SvodagView,
+    environment: &Image2d,
+    sampler: &Sampler,
+    reservoir: Reservoir,
+) -> Vec3 {
+    let albedo = vec3(constants.albedo_r, constants.albedo_g, constants.albedo_b);
+    let target = ShadingPoint::new(
+        hit.normal, view, albedo, constants.metallic, constants.roughness,
+    );
+    let incoming = match reservoir.sample() {
         LightSample::Environment(light) => environment_radiance(environment, sampler, light),
         LightSample::None => Vec3::ZERO,
     };
-    let (finalized, selected) = reservoir_builder.finalize(&target, incoming);
-    *reservoir = finalized;
-    let visible = match finalized.sample() {
+    let selected = target.evaluate(reservoir.sample(), incoming);
+    let epsilon = (-(constants.max_depth.min(23) as f32)).exp2() * 0.001;
+    let visible = match reservoir.sample() {
         LightSample::Environment(light) => {
             !trace(
                 hit.position + hit.normal * epsilon,
@@ -184,7 +177,7 @@ fn restir_di(
     };
 
     if visible {
-        finalized.w * selected.contribution
+        reservoir.w * selected.contribution
     } else {
         Vec3::ZERO
     }
