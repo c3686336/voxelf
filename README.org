@@ -50,18 +50,30 @@ single-bounce environment lighting, not indirect global illumination.
 Sampling uses =shader::rng::sample_2d= and =shader::rng::sample= with
 [[https://github.com/DEShawResearch/random123][Random123's Threefry2x32-20]].
 The integer pixel coordinates form the key; =(counter, frame_seed)= forms the
-counter pair, where =rng::merge_counter(stream, sample_index)= packs a two-bit
-=RngStream= tag above the 30-bit sample index. Each sample is directly
+counter pair, where =rng::merge_counter(stream, sample_index)= packs a three-bit
+=RngStream= tag above the 29-bit sample index. Each sample is directly
 addressable, independent of sample count and call order, so replay does not
 require advancing mutable RNG state. Because =RngStream::SamplePicking= is =0=,
 =Reference= and =ReSTIR DI= generate identical candidate hemisphere directions
 for a given pixel and seed and share the same unbiased expected direct radiance;
 =ReSTIR DI= draws reservoir selection thresholds from =RngStream::SampleMerging=
 (=1=) and temporal merge thresholds from =RngStream::TemporalReuse= (=2=).
-Without compatible history, =samples_per_pixel = 1= reduces to the same
-single-sample estimator as =Reference=. At =samples_per_pixel > 1=, initial RIS
-evaluates all =M= unoccluded candidates and traces one visibility ray for the
-final selected sample instead of one per candidate.
+Spatial neighbor picking uses stream =3=, neighbor merging uses =4=, and canonical
+merging uses =5=. Before reuse, =samples_per_pixel = 1= produces the same
+single-sample estimator as =Reference=; the final image can differ once either
+reuse pass accepts another reservoir. Initial RIS evaluates all =M= unoccluded
+candidates, but only the final selected direction gets a visibility ray.
+
+* ReSTIR reuse
+
+A reservoir stores one environment direction, not an accumulated pixel color.
+=m= is candidate-count bookkeeping used by the MIS balance function, =w= is its
+normalized estimator weight, =p_hat= caches the selected sample's unoccluded
+target density, and =proposal_normal= identifies the hemisphere it represents.
+Reusing a direction never reuses old visibility: shadowing is checked at the
+current surface after both reuse passes.
+
+** Reservoir weights
 
 Target evaluation is shared through =shader::reservoir::TargetEvaluator= and its
 shading-point implementation =shader::integrator::ShadingPoint=. =ShadingPoint=
@@ -101,11 +113,11 @@ The two-source balance functions are =b_i(y) = M_i q_i(y) / sum_j(M_j q_j(y))=,
 where =q_i(y) = max(N_i · y, 0) / pi= uses each source's recorded hemisphere.
 They are partition-of-unity MIS weights, not PDFs of the RIS-selected directions.
 Each merge mass is =b_i(y_i) * W_i * p_hat_current(y_i)=. Finalization divides
-their sum by the selected destination target only; =m= remains the combined
-candidate count. Identical hemispheres reduce to count-weighted reuse, while
-exclusive support gets full weight rather than being diluted by incompatible
-history. These helpers implement a single canonical/neighbor pair, not a complete
-multi-neighbor spatial MIS policy.
+their sum by the selected destination target only; =m= remains merge-count
+metadata, not an additional normalization divisor. Identical hemispheres reduce
+to count-weighted reuse, while exclusive support gets full weight rather than
+being diluted by incompatible history. The helpers handle one pair; spatial
+reuse averages several such pair estimators.
 
 =shader::kernels::temporal= and =shader::kernels::spatial= in
 =shader/src/kernels.rs= are the editing points for temporal and spatial reuse.
@@ -115,16 +127,25 @@ sampler, and a read-only input =Reservoir= slice. The fragment entry points
 (=main_fs_temporal= and =main_fs=, sharing =main_vs=) own the output buffer writes
 so neighbor reads in =spatial= are never in-place.
 
-=integrator::initial_reservoir= returns a finalized =Reservoir= and records its
-axis-aligned proposal normal for front-facing hits, including empty selections.
-=kernels::temporal= checks reprojection and buffer bounds, loads history, and
-evaluates =previous.p_hat= in the previous sample's direction at the current
-surface. It then merges the canonical and previous samples separately with
-=pairwise_canonical= and =pairwise_neighbor=, using =TemporalReuse= RNG counters
-=0= and =1=. The selected sample is evaluated once more for =finalize_mis=.
-Tagged zero-weight history still participates in the balance function; absent or
-untagged history contributes neither mass nor count. Unlike normal-equality
-rejection, pairwise MIS also handles partially overlapping hemispheres.
+** Temporal pass
+
+1. =integrator::initial_reservoir= generates this pixel's fresh candidates and
+   returns one finalized reservoir. Its recorded normal is the current surface's
+   hemisphere, even when the selection is empty.
+2. Reproject the current hit into the previous camera and check pixel/buffer
+   bounds. Missing history returns the fresh reservoir unchanged.
+3. Load the previous frame's final reservoir and cap its =m= to 20 candidates
+   before either MIS term. Its normalized =w= is not rescaled. This is a candidate
+   cap, not a 20-frame cap.
+4. Sample environment radiance in the history direction and evaluate its
+   =p_hat= at the current surface. Merge the fresh/history pair with the two
+   helpers below and separate =TemporalReuse= counters =0= and =1=.
+5. Evaluate the selected direction for =finalize_mis= and tag the result with the
+   current proposal hemisphere. There is one pair, so no pair-count averaging.
+
+Tagged zero-weight history still participates in the balance function; absent
+or untagged history contributes neither mass nor count. Pairwise MIS handles
+partially overlapping hemispheres without requiring identical normals.
 
 The shared reservoir API is:
 
@@ -143,9 +164,31 @@ let mut result = builder.finalize_mis(target.evaluate(builder.sample, selected_i
 result.proposal_normal = canonical.proposal_normal;
 #+end_src
 
-=kernels::spatial= currently preserves the temporal reservoir unchanged. Visibility
-is evaluated at the current surface only, after reuse; no cached visibility or
-general disocclusion test is used.
+** Spatial pass
+
+1. The canonical source is this pixel's reservoir from the completed temporal
+   pass. The entire temporal buffer is immutable for this pass.
+2. Attempt =SPATIAL_SAMPLES = 5= pixel locations uniformly in a disk of
+   =SPATIAL_RADIUS = 30= physical pixels around the current pixel center.
+   Reject offscreen/nonfinite coordinates before converting to integers; index
+   accepted locations with =y * width + x=.
+3. Skip neighbors without recorded proposal support or candidate count. A valid
+   zero-weight neighbor is still accepted. Re-evaluate each accepted neighbor's
+   =p_hat= at the current surface, keeping its =w= and source hemisphere.
+4. Merge canonical/neighbor MIS terms for each accepted pair. If =K= pairs are
+   accepted, divide the accumulated merge mass by =K=, then call =finalize_mis=:
+   each pair estimates the entire integral, so summing pairs would multiply
+   brightness by =K=. Do not divide by =builder.m= instead.
+5. If no pair is accepted, return the canonical reservoir unchanged. Otherwise
+   keep the selected direction and record the current proposal hemisphere.
+
+The disk PDF is =1 / (pi * radius^2)= in inverse pixel area. It is distinct from
+the light-direction proposal =q= used by MIS. No inverse disk-PDF factor enters
+the lighting estimate: this pass averages selected pair estimators rather than
+integrating over framebuffer area. Source counts are retained as bookkeeping;
+they are not a count of independent shadow rays.
+
+** Camera history and GPU buffers
 
 =shader::motion::camera_motion= computes =MotionVector { delta: Vec2, valid: bool }=
 from the static world-space hit and current physical pixel center =frag_coord.xy=

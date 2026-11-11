@@ -9,14 +9,16 @@ pub enum RngStream {
     SamplePicking = 0,
     SampleMerging = 1,
     TemporalReuse = 2,
-    SpatialReuse = 3,
+    SpatialPick = 3,
+    SpatialMergingNeighbor = 4,
+    SpatialMergingCannonical = 5,
 }
 
 #[inline]
 pub fn merge_counter(stream: RngStream, index: u32) -> u32 {
-    assert!(index < (1u32 << 30));
+    assert!(index < (1u32 << 29));
 
-    let c = ((stream as u32) << 30) | index;
+    let c = ((stream as u32) << 29) | index;
     c as u32
 }
 

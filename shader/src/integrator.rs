@@ -64,6 +64,14 @@ fn sample_hemisphere(normal: Vec3, u: Vec2) -> (Vec3, f32) {
     (direction, z / PI)
 }
 
+/// Uniform area sampling of a disk; the returned density is in inverse pixel area.
+#[inline]
+pub fn sample_disc(origin: Vec2, radius: f32, u: Vec2) -> (Vec2, f32) {
+    let r = u.x.sqrt();
+    let theta = u.y * TAU;
+    (vec2(r * theta.cos() * radius, r * theta.sin() * radius) + origin, 1.0 / (PI * radius * radius))
+}
+
 pub fn environment_radiance(environment: &Image2d, sampler: &Sampler, direction: Vec3) -> Vec3 {
     let uv = vec2(
         0.5 + direction.z.atan2(direction.x) / TAU,
@@ -196,6 +204,24 @@ pub fn shade_reservoir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_sampler_covers_area_with_normalized_pdf() {
+        let origin = vec2(17.0, 23.0);
+        let radius = 30.0;
+        let area = PI * radius * radius;
+        let mut mean_radius_squared = 0.0;
+        for i in 0..256 {
+            let u = vec2((i as f32 + 0.5) / 256.0, i as f32 / 256.0);
+            let (position, pdf) = sample_disc(origin, radius, u);
+            let radius_squared = (position - origin).length_squared();
+            assert!(radius_squared <= radius * radius);
+            assert!((pdf * area - 1.0).abs() < 1e-6);
+            mean_radius_squared += radius_squared / 256.0;
+        }
+        // Uniform disk area has E[r^2] = R^2 / 2, not R^2 / 3.
+        assert!((mean_radius_squared - radius * radius * 0.5).abs() < 0.001);
+    }
 
     #[test]
     fn shading_point_target_is_unoccluded_rgb_in_solid_angle() {
