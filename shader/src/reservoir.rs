@@ -70,22 +70,26 @@ impl ReservoirBuilder {
         self.m += shifted.m;
     }
 
-    pub fn finalize<T: TargetEvaluator>(
-        &self,
-        target: &T,
-        incoming: Vec3,
-    ) -> (Reservoir, TargetEvaluation) {
-        let selected = match self.sample {
-            LightSample::Environment(_) => target.evaluate(self.sample, incoming),
-            LightSample::None => TargetEvaluation::ZERO,
-        };
+    /// Finalizes initial RIS using the selected sample's target evaluation.
+    pub fn finalize(&self, selected: TargetEvaluation) -> Reservoir {
+        self.finalize_with_normalization(selected, self.m as f32)
+    }
+
+    /// Finalizes MIS mass without a second division by candidate count.
+    pub fn finalize_mis(&self, selected: TargetEvaluation) -> Reservoir {
+        self.finalize_with_normalization(selected, 1.0)
+    }
+
+    fn finalize_with_normalization(&self, selected: TargetEvaluation, normalization: f32) -> Reservoir {
         let p_hat = selected.p_hat();
         let w = if self.m > 0 && p_hat > 0.0 {
-            self.w_total / (self.m as f32 * p_hat)
+            self.w_total / (normalization * p_hat)
         } else {
             0.0
         };
-        (Reservoir::from_sample(self.sample, w, self.m), selected)
+        let mut reservoir = Reservoir::from_sample(self.sample, w, self.m);
+        reservoir.p_hat = p_hat;
+        reservoir
     }
 }
 
@@ -97,7 +101,8 @@ pub struct Reservoir {
     pub m: u32,
     pub sample_kind: u32,
     pub proposal_normal: u32,
-    pub padding: u32,
+    /// Selected target density. Refresh at the destination before pairwise reuse.
+    pub p_hat: f32,
 }
 
 const _: [(); 32] = [(); core::mem::size_of::<Reservoir>()];
@@ -109,7 +114,7 @@ impl Reservoir {
         m: 0,
         sample_kind: 0,
         proposal_normal: 0,
-        padding: 0,
+        p_hat: 0.0,
     };
 
     fn from_sample(sample: LightSample, w: f32, m: u32) -> Self {
@@ -123,7 +128,7 @@ impl Reservoir {
             m,
             sample_kind,
             proposal_normal: 0,
-            padding: 0,
+            p_hat: 0.0,
         }
     }
 
@@ -132,11 +137,6 @@ impl Reservoir {
         self.proposal_normal = encode_proposal_normal(normal);
     }
 
-    /// Checks proposal support independently of the selected sample or weight.
-    pub fn has_matching_proposal(&self, normal: Vec3) -> bool {
-        let code = encode_proposal_normal(normal);
-        code != 0 && self.proposal_normal == code
-    }
 
     pub fn sample(&self) -> LightSample {
         match self.sample_kind {
@@ -202,12 +202,77 @@ fn encode_proposal_normal(normal: Vec3) -> u32 {
     }
 }
 
+/// Cosine PDF without its common 1/pi factor, which cancels in the balance ratio.
+fn proposal_cosine(normal: u32, sample: LightSample) -> f32 {
+    if let LightSample::Environment(direction) = sample {
+        let cosine = match normal {
+            1 => direction.x,
+            2 => -direction.x,
+            3 => direction.y,
+            4 => -direction.y,
+            5 => direction.z,
+            6 => -direction.z,
+            _ => 0.0,
+        };
+        cosine.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn pairwise_balance(normal: u32, other_normal: u32, sample: LightSample, m: u32, other_m: u32) -> f32 {
+    let own = m as f32 * proposal_cosine(normal, sample);
+    let total = own + other_m as f32 * proposal_cosine(other_normal, sample);
+    if total > 0.0 { own / total } else { 0.0 }
+}
+
 #[derive(Clone, Copy)]
 pub struct ShiftedReservoir {
     pub sample: LightSample,
     pub w: f32,
     pub m: u32,
 }
+
+/// Canonical MIS mass, or the original estimate when neighbor support is unknown.
+/// Both reservoirs' cached p_hat values must describe the same destination.
+pub fn pairwise_canonical(canonical: Reservoir, neighbor: Reservoir) -> ShiftedReservoir {
+    let balance = if pairwise_available(&canonical, &neighbor) {
+        pairwise_balance(
+            canonical.proposal_normal, neighbor.proposal_normal,
+            canonical.sample(), canonical.m, neighbor.m,
+        )
+    } else {
+        1.0
+    };
+    ShiftedReservoir {
+        sample: canonical.sample(),
+        w: balance * canonical.w * canonical.p_hat,
+        m: canonical.m,
+    }
+}
+
+/// Neighbor MIS mass. Missing support contributes neither mass nor count.
+/// The neighbor's cached p_hat must be refreshed at the canonical destination.
+pub fn pairwise_neighbor(neighbor: Reservoir, canonical: Reservoir) -> ShiftedReservoir {
+    if !pairwise_available(&canonical, &neighbor) {
+        return ShiftedReservoir { sample: LightSample::None, w: 0.0, m: 0 };
+    }
+    let balance = pairwise_balance(
+        neighbor.proposal_normal, canonical.proposal_normal,
+        neighbor.sample(), neighbor.m, canonical.m,
+    );
+    ShiftedReservoir {
+        sample: neighbor.sample(),
+        w: balance * neighbor.w * neighbor.p_hat,
+        m: neighbor.m,
+    }
+}
+
+fn pairwise_available(canonical: &Reservoir, neighbor: &Reservoir) -> bool {
+    canonical.m > 0 && neighbor.m > 0
+        && canonical.proposal_normal != 0 && neighbor.proposal_normal != 0
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -248,57 +313,165 @@ mod tests {
         builder
     }
 
+    struct CosineTarget(Vec3);
+
+    impl TargetEvaluator for CosineTarget {
+        fn evaluate(&self, sample: LightSample, incoming: Vec3) -> TargetEvaluation {
+            let contribution = match sample {
+                LightSample::Environment(direction) => incoming * self.0.dot(direction).max(0.0),
+                LightSample::None => Vec3::ZERO,
+            };
+            TargetEvaluation { contribution }
+        }
+    }
+
+    fn tagged(sample: LightSample, w: f32, m: u32, normal: Vec3) -> Reservoir {
+        let mut reservoir = Reservoir::from_sample(sample, w, m);
+        reservoir.set_proposal_normal(normal);
+        reservoir
+    }
+
+    fn resample_pairwise(
+        fresh: &Reservoir,
+        history: &Reservoir,
+        target: &impl TargetEvaluator,
+        incoming: Vec3,
+        history_incoming: Vec3,
+        coin: f32,
+    ) -> Reservoir {
+        let mut canonical = *fresh;
+        canonical.p_hat = target.evaluate(canonical.sample(), incoming).p_hat();
+        let mut previous = *history;
+        previous.p_hat = target.evaluate(previous.sample(), history_incoming).p_hat();
+        let mut builder = ReservoirBuilder::new();
+        builder.merge(pairwise_canonical(canonical, previous), 0.5);
+        builder.merge(pairwise_neighbor(previous, canonical), coin);
+        let selected_incoming = if builder.sample == fresh.sample() { incoming } else { history_incoming };
+        let mut result = builder.finalize_mis(target.evaluate(builder.sample, selected_incoming));
+        result.proposal_normal = canonical.proposal_normal;
+        result
+    }
+
     #[test]
-    fn proposal_support_matches_only_the_same_axis_normal() {
-        let normals = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
-        for normal in normals {
-            let mut reservoir = Reservoir::from_sample(LightSample::Environment(Vec3::Y), 1.0, 2);
-            reservoir.set_proposal_normal(normal);
-            for other in normals {
-                assert_eq!(reservoir.has_matching_proposal(other), normal == other);
+    fn pairwise_identical_support_uses_counts_without_double_normalization() {
+        let sample = LightSample::Environment(Vec3::X);
+        let target = CosineTarget(Vec3::X);
+        let selected = target.evaluate(sample, Vec3::ONE);
+        let mut initial = ReservoirBuilder::new();
+        initial.update(sample, selected.candidate_weight(0.5), 0.0);
+        let mut canonical = initial.finalize(selected);
+        canonical.set_proposal_normal(Vec3::X);
+
+        let old_selected = target.evaluate(sample, Vec3::splat(10.0));
+        let mut old = ReservoirBuilder::new();
+        for _ in 0..3 {
+            old.update(sample, old_selected.candidate_weight(0.25), 0.0);
+        }
+        let mut previous = old.finalize(old_selected);
+        previous.set_proposal_normal(Vec3::X);
+        previous.p_hat = selected.p_hat();
+
+        let mut builder = ReservoirBuilder::new();
+        builder.merge(pairwise_canonical(canonical, previous), 0.5);
+        builder.merge(pairwise_neighbor(previous, canonical), 0.5);
+        let result = builder.finalize_mis(target.evaluate(builder.sample, Vec3::ONE));
+        assert_close(result.w, 3.5);
+        assert_eq!(result.m, 4);
+    }
+
+    #[test]
+    fn pairwise_disjoint_hemispheres_do_not_dilute_fresh_estimate() {
+        for normal in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
+            let fresh = tagged(LightSample::Environment(normal), 2.0, 1, normal);
+            let history = tagged(LightSample::Environment(-normal), 10.0, 99, -normal);
+            let result = resample_pairwise(
+                &fresh, &history, &CosineTarget(normal), Vec3::ONE, Vec3::splat(100.0), 0.0,
+            );
+            assert_eq!(result.sample(), fresh.sample());
+            assert_close(result.w, 2.0);
+            assert_eq!(result.m, 100);
+        }
+    }
+
+    #[test]
+    fn pairwise_overlap_and_exclusive_support_preserve_expected_rgb() {
+        // Discrete quadrature: X and the diagonal are equally likely at the
+        // current source; Y and the diagonal are equally likely at history.
+        // Source targets are constant on their two nodes, so RIS has W=2 for
+        // any M. Current M=1 and history M=3 make overlap balances 1/4 and 3/4.
+        let diagonal = (Vec3::X + Vec3::Y).normalize();
+        let current_samples = [
+            (LightSample::Environment(Vec3::X), Vec3::new(3.0, 0.0, 0.0)),
+            (LightSample::Environment(diagonal), Vec3::new(0.0, 3.0 / diagonal.x, 0.0)),
+        ];
+        let history_samples = [
+            (LightSample::Environment(Vec3::Y), Vec3::new(0.0, 0.0, 3.0)),
+            current_samples[1],
+        ];
+        let target = CosineTarget(Vec3::X);
+        let mut expectation = Vec3::ZERO;
+        for (sample, incoming) in current_samples {
+            let fresh = tagged(sample, 2.0, 1, Vec3::X);
+            for (history_sample, history_incoming) in history_samples {
+                let history = tagged(history_sample, 2.0, 3, Vec3::Y);
+                // All selection probabilities here are multiples of 1/28.
+                for i in 0..28 {
+                    let result = resample_pairwise(
+                        &fresh, &history, &target, incoming, history_incoming, (i as f32 + 0.5) / 28.0,
+                    );
+                    let selected_incoming = if result.sample() == sample {
+                        incoming
+                    } else {
+                        history_incoming
+                    };
+                    expectation += target.evaluate(result.sample(), selected_incoming).contribution
+                        * result.w / 112.0;
+                }
             }
         }
+        assert_rgb_close(expectation, Vec3::new(3.0, 3.0, 0.0));
     }
 
     #[test]
-    fn untagged_and_invalid_proposals_do_not_match() {
-        let untagged = Reservoir::from_sample(LightSample::Environment(Vec3::X), 1.0, 2);
-        for normal in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
-            assert!(!untagged.has_matching_proposal(normal));
-            assert!(!Reservoir::EMPTY.has_matching_proposal(normal));
-        }
-        let mut reservoir = untagged;
-        for invalid in [Vec3::ZERO, Vec3::ONE, Vec3::X * 2.0, Vec3::new(1.0, 0.001, 0.0)] {
-            reservoir.set_proposal_normal(Vec3::X);
-            assert!(!reservoir.has_matching_proposal(invalid));
-            reservoir.set_proposal_normal(invalid);
-            assert!(!reservoir.has_matching_proposal(invalid));
-            assert!(!reservoir.has_matching_proposal(Vec3::X));
-        }
+    fn pairwise_black_fresh_sample_can_select_illuminated_history() {
+        let fresh = tagged(LightSample::None, 0.0, 1, Vec3::X);
+        let history = tagged(LightSample::Environment(Vec3::X), 2.0, 3, Vec3::X);
+        let result = resample_pairwise(
+            &fresh, &history, &CosineTarget(Vec3::X), Vec3::ZERO, Vec3::new(10.0, 2.0, 1.0), 0.75,
+        );
+        assert_eq!(result.sample(), history.sample());
+        assert_close(result.w, 1.5);
+        assert_eq!(result.m, 4);
     }
 
     #[test]
-    fn tagged_zero_weight_history_preserves_normalization_count() {
-        let black = DirectionalTarget { x: Vec3::ZERO, y: Vec3::ZERO };
-        let (mut history, _) = two_candidates(&black, 0.0).finalize(&black, Vec3::ONE);
-        history.set_proposal_normal(Vec3::X);
-        assert_eq!(history.w, 0.0);
-        assert_eq!(history.m, 2);
-        assert_eq!(history.sample(), LightSample::None);
-        assert!(history.has_matching_proposal(Vec3::X));
-
-        let target = DirectionalTarget { x: Vec3::ONE, y: Vec3::ONE };
-        let mut builder = ReservoirBuilder::new();
-        if history.has_matching_proposal(Vec3::X) {
-            builder.merge(history.shift_environment(&target, Vec3::ONE), 0.0);
-        }
-        let sample = LightSample::Environment(Vec3::X);
-        builder.update(sample, target.evaluate(sample, Vec3::ONE).candidate_weight(0.5), 0.0);
-        let (result, selected) = builder.finalize(&target, Vec3::ONE);
-        assert_eq!(result.m, 3);
-        assert_close(result.w, 2.0 / 3.0);
-        assert_rgb_close(selected.contribution * result.w, Vec3::splat(2.0 / 3.0));
+    fn pairwise_zero_weight_history_still_participates_in_balance() {
+        let fresh = tagged(LightSample::Environment(Vec3::X), 2.0, 1, Vec3::X);
+        let history = tagged(LightSample::None, 0.0, 3, Vec3::X);
+        let result = resample_pairwise(
+            &fresh, &history, &CosineTarget(Vec3::X), Vec3::ONE, Vec3::ZERO, 0.0,
+        );
+        assert_eq!(result.sample(), fresh.sample());
+        assert_close(result.w, 0.5);
+        assert_eq!(result.m, 4);
     }
+
+    #[test]
+    fn pairwise_missing_history_support_preserves_fresh_estimate() {
+        let fresh = tagged(LightSample::Environment(Vec3::X), 2.0, 1, Vec3::X);
+        for history in [
+            Reservoir::EMPTY,
+            Reservoir::from_sample(LightSample::Environment(Vec3::Y), 10.0, 99),
+        ] {
+            let result = resample_pairwise(
+                &fresh, &history, &CosineTarget(Vec3::X), Vec3::ONE, Vec3::ONE, 0.0,
+            );
+            assert_eq!(result.sample(), fresh.sample());
+            assert_close(result.w, 2.0);
+            assert_eq!(result.m, fresh.m);
+        }
+    }
+
 
     #[test]
     fn normalization_uses_selected_target_and_candidate_count() {
@@ -307,7 +480,8 @@ mod tests {
             y: Vec3::new(0.0, 4.0, 0.0),
         };
         let builder = two_candidates(&target, 0.9);
-        let (reservoir, selected) = builder.finalize(&target, Vec3::ONE);
+        let selected = target.evaluate(builder.sample, Vec3::ONE);
+        let reservoir = builder.finalize(selected);
         assert_eq!(reservoir.sample(), LightSample::Environment(Vec3::X));
         assert_eq!(reservoir.m, 2);
         assert_close(builder.w_total, 20.0);
@@ -325,7 +499,8 @@ mod tests {
         builder.update(x, target.evaluate(x, Vec3::ONE).candidate_weight(0.0), 0.0);
         builder.update(y, target.evaluate(y, Vec3::ONE).candidate_weight(0.0), 0.0);
         builder.update(y, target.evaluate(y, Vec3::ONE).candidate_weight(0.5), 0.0);
-        let (reservoir, selected) = builder.finalize(&target, Vec3::ONE);
+        let selected = target.evaluate(builder.sample, Vec3::ONE);
+        let reservoir = builder.finalize(selected);
         assert_eq!(reservoir.m, 4);
         assert_close(reservoir.w, 0.5);
         assert_rgb_close(selected.contribution * reservoir.w, Vec3::splat(0.5));
@@ -334,13 +509,14 @@ mod tests {
     #[test]
     fn empty_and_zero_target_reservoirs_remain_finite() {
         let black = DirectionalTarget { x: Vec3::ZERO, y: Vec3::ZERO };
-        let (empty, selected) = ReservoirBuilder::new().finalize(&black, Vec3::ONE);
+        let selected = TargetEvaluation::ZERO;
+        let empty = ReservoirBuilder::new().finalize(selected);
         assert_eq!(empty.sample(), LightSample::None);
         assert_eq!(empty.m, 0);
         assert_eq!(empty.w, 0.0);
-        assert_eq!(selected.contribution, Vec3::ZERO);
         let builder = two_candidates(&black, 0.0);
-        let (reservoir, selected) = builder.finalize(&black, Vec3::ONE);
+        let selected = black.evaluate(builder.sample, Vec3::ONE);
+        let reservoir = builder.finalize(selected);
         assert_eq!(reservoir.m, 2);
         assert_eq!(reservoir.w, 0.0);
         assert_eq!(reservoir.sample(), LightSample::None);
@@ -353,7 +529,8 @@ mod tests {
     #[test]
     fn environment_identity_shift_uses_destination_target() {
         let source_target = DirectionalTarget { x: Vec3::ONE, y: Vec3::ONE };
-        let (source, _) = two_candidates(&source_target, 0.9).finalize(&source_target, Vec3::ONE);
+        let source_builder = two_candidates(&source_target, 0.9);
+        let source = source_builder.finalize(source_target.evaluate(source_builder.sample, Vec3::ONE));
         let destination = DirectionalTarget { x: Vec3::new(2.0, 3.0, 4.0), y: Vec3::ONE };
         let shifted = source.shift_environment(&destination, Vec3::ONE);
         assert_eq!(shifted.sample, source.sample());
@@ -361,7 +538,8 @@ mod tests {
         assert_close(shifted.w, 9.0 * source.w * source.m as f32);
         let mut builder = ReservoirBuilder::new();
         builder.merge(shifted, 0.0);
-        let (result, selected) = builder.finalize(&destination, Vec3::ONE);
+        let selected = destination.evaluate(builder.sample, Vec3::ONE);
+        let result = builder.finalize(selected);
         assert_close(result.w, source.w);
         assert_rgb_close(selected.contribution * result.w, destination.x * source.w);
     }
@@ -369,20 +547,23 @@ mod tests {
     #[test]
     fn destination_without_support_preserves_count_with_zero_mass() {
         let source_target = DirectionalTarget { x: Vec3::ONE, y: Vec3::ONE };
-        let (source, _) = two_candidates(&source_target, 0.9).finalize(&source_target, Vec3::ONE);
+        let source_builder = two_candidates(&source_target, 0.9);
+        let source = source_builder.finalize(source_target.evaluate(source_builder.sample, Vec3::ONE));
         let destination = DirectionalTarget { x: Vec3::ZERO, y: Vec3::ONE };
         let shifted = source.shift_environment(&destination, Vec3::ONE);
         assert_eq!(shifted.w, 0.0);
         assert_eq!(shifted.m, 2);
         let mut builder = ReservoirBuilder::new();
         builder.merge(shifted, 0.0);
-        let (result, selected) = builder.finalize(&destination, Vec3::ONE);
+        let selected = destination.evaluate(builder.sample, Vec3::ONE);
+        let result = builder.finalize(selected);
         assert_eq!(result.m, 2);
         assert_eq!(result.w, 0.0);
         assert_eq!(selected.contribution * result.w, Vec3::ZERO);
         let y = LightSample::Environment(Vec3::Y);
         builder.update(y, destination.evaluate(y, Vec3::ONE).candidate_weight(0.5), 0.0);
-        let (result, selected) = builder.finalize(&destination, Vec3::ONE);
+        let selected = destination.evaluate(builder.sample, Vec3::ONE);
+        let result = builder.finalize(selected);
         assert_eq!(result.m, 3);
         assert_close(result.w, 2.0 / 3.0);
         assert_rgb_close(selected.contribution * result.w, Vec3::splat(2.0 / 3.0));
@@ -391,7 +572,8 @@ mod tests {
     #[test]
     fn merge_uses_shifted_mass_and_represented_count() {
         let target = DirectionalTarget { x: Vec3::ONE, y: Vec3::splat(2.0) };
-        let (source, _) = two_candidates(&target, 0.9).finalize(&target, Vec3::ONE);
+        let source_builder = two_candidates(&target, 0.9);
+        let source = source_builder.finalize(target.evaluate(source_builder.sample, Vec3::ONE));
         let shifted = source.shift_environment(&target, Vec3::ONE);
         let mut builder = ReservoirBuilder::new();
         builder.merge(shifted, 0.0);
@@ -400,7 +582,8 @@ mod tests {
         assert_eq!(builder.sample, y);
         assert_eq!(builder.m, 3);
         assert_close(builder.w_total, 36.0);
-        let (result, selected) = builder.finalize(&target, Vec3::ONE);
+        let selected = target.evaluate(builder.sample, Vec3::ONE);
+        let result = builder.finalize(selected);
         assert_close(result.w, 2.0);
         assert_rgb_close(selected.contribution * result.w, Vec3::splat(4.0));
     }
@@ -415,7 +598,9 @@ mod tests {
         let mut visible_expectation = Vec3::ZERO;
         for interval in 0..22 {
             let coin = (interval as f32 + 0.5) / 22.0;
-            let (reservoir, selected) = two_candidates(&target, coin).finalize(&target, Vec3::ONE);
+            let builder = two_candidates(&target, coin);
+            let selected = target.evaluate(builder.sample, Vec3::ONE);
+            let reservoir = builder.finalize(selected);
             let radiance = selected.contribution * reservoir.w;
             expectation += radiance / 22.0;
             if reservoir.sample() == LightSample::Environment(Vec3::Y) {

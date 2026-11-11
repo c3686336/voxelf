@@ -123,7 +123,7 @@ pub fn initial_reservoir(
     constants: &RenderParams,
     environment: &Image2d,
     sampler: &Sampler,
-) -> ReservoirBuilder {
+) -> Reservoir {
     let albedo = vec3(constants.albedo_r, constants.albedo_g, constants.albedo_b);
     let target = ShadingPoint::new(
         hit.normal, view, albedo, constants.metallic, constants.roughness,
@@ -140,7 +140,17 @@ pub fn initial_reservoir(
         reservoir_builder.update(sample, target.evaluate(sample, incoming).candidate_weight(pdf), coin);
     }
 
-    reservoir_builder
+    let incoming = match reservoir_builder.sample {
+        LightSample::Environment(light) => environment_radiance(environment, sampler, light),
+        LightSample::None => Vec3::ZERO,
+    };
+    let selected = target.evaluate(reservoir_builder.sample, incoming);
+    let mut reservoir = reservoir_builder.finalize(selected);
+    if hit.normal.dot(view) > 0.0 {
+        // Even an empty selection represents proposals from this hemisphere.
+        reservoir.set_proposal_normal(hit.normal);
+    }
+    reservoir
 }
 
 pub fn shade_reservoir(

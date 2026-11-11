@@ -5,10 +5,13 @@ use spirv_std::Sampler;
 use crate::{CameraData, Hit, RenderParams, SvodagView, integrator};
 use crate::motion::MotionVector;
 use crate::integrator::{ShadingPoint, environment_radiance};
-use crate::reservoir::{LightSample, Reservoir};
+use crate::reservoir::{
+    LightSample, Reservoir, ReservoirBuilder, TargetEvaluator,
+    pairwise_canonical, pairwise_neighbor,
+};
 use crate::rng;
 
-/// Initial RIS plus checked, same-hemisphere temporal reuse for environment lighting.
+/// Initial RIS plus checked pairwise-MIS temporal reuse for environment lighting.
 pub fn temporal(
     hit: Hit,
     view: Vec3,
@@ -21,7 +24,7 @@ pub fn temporal(
     sampler: &Sampler,
     previous_reservoirs: &[Reservoir],
 ) -> Reservoir {
-    let mut initial = integrator::initial_reservoir(hit, view, pixel, constants, environment, sampler);
+    let initial = integrator::initial_reservoir(hit, view, pixel, constants, environment, sampler);
     let albedo: Vec3 = vec3(constants.albedo_r, constants.albedo_g, constants.albedo_b);
     let target = ShadingPoint::new(
         hit.normal, view, albedo, constants.metallic, constants.roughness,
@@ -31,32 +34,38 @@ pub fn temporal(
     if let Some(previous_pixel) = motion.previous_pixel(pixel, extent) {
         let index = (previous_pixel.y * extent.x + previous_pixel.x) as usize;
         if index < previous_reservoirs.len() {
-            let history = &previous_reservoirs[index];
-            if history.m > 0 && history.has_matching_proposal(hit.normal) {
-                let incoming = match history.sample() {
+            let mut previous = previous_reservoirs[index];
+            if initial.proposal_normal != 0 && previous.m > 0 && previous.proposal_normal != 0 {
+                let history_incoming = match previous.sample() {
                     LightSample::Environment(light) => environment_radiance(environment, sampler, light),
                     LightSample::None => Vec3::ZERO,
                 };
-                let shifted = history.shift_environment(&target, incoming);
-                let coin = rng::sample(
-                    pixel, constants.seed, rng::merge_counter(rng::RngStream::TemporalReuse, 0),
+                previous.p_hat = target.evaluate(previous.sample(), history_incoming).p_hat();
+                let mut builder = ReservoirBuilder::new();
+                builder.merge(
+                    pairwise_canonical(initial, previous),
+                    rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::TemporalReuse, 0)),
                 );
-                initial.merge(shifted, coin);
+                builder.merge(
+                    pairwise_neighbor(previous, initial),
+                    rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::TemporalReuse, 1)),
+                );
+                let incoming = if builder.sample == previous.sample() {
+                    history_incoming
+                } else {
+                    match builder.sample {
+                        LightSample::Environment(light) => environment_radiance(environment, sampler, light),
+                        LightSample::None => Vec3::ZERO,
+                    }
+                };
+                let mut result = builder.finalize_mis(target.evaluate(builder.sample, incoming));
+                result.proposal_normal = initial.proposal_normal;
+                return result;
             }
         }
     }
 
-    // Merge can replace the fresh selection, including when all fresh weights are zero.
-    let incoming = match initial.sample {
-        LightSample::Environment(light) => environment_radiance(environment, sampler, light),
-        LightSample::None => Vec3::ZERO,
-    };
-    let mut reservoir = initial.finalize(&target, incoming).0;
-    if hit.normal.dot(view) > 0.0 {
-        // Empty selections still represent proposals from this hemisphere.
-        reservoir.set_proposal_normal(hit.normal);
-    }
-    reservoir
+    initial
 }
 
 /// Spatial editing boundary. Preserves this pixel's temporal reservoir.
@@ -73,5 +82,9 @@ pub fn spatial(
     _sampler: &Sampler,
     temporal_reservoirs: &[Reservoir],
 ) -> Reservoir {
-    temporal_reservoirs[(pixel.y * camera.viewport.y as u32 + pixel.x) as usize]
+    let initial = temporal_reservoirs[(pixel.y * camera.viewport.y as u32 + pixel.x) as usize];
+
+    
+
+    initial
 }

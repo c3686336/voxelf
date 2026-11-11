@@ -74,10 +74,12 @@ stores the unoccluded solid-angle RGB contribution
 =p_hat= as the sum of its RGB channels (=contribution.element_sum()=), without
 shadow visibility. =TargetEvaluation::candidate_weight(q)= returns =p_hat / q=
 (or =0.0= when =q <= 0.0= or =p_hat <= 0.0=), and zero-weight candidates still
-count toward the proposal count =m=. =ReservoirBuilder::finalize(&target, incoming)= computes the resampling
-normalization weight =w = w_total / (m as f32 * p_hat(selected))= and returns
-both the finalized =Reservoir= and the selected =TargetEvaluation= for callers
-within a kernel. Because candidate generation and final shading run in separate
+count toward the proposal count =m=. Callers evaluate the selected sample before
+=ReservoirBuilder::finalize(selected_target)=, which returns a =Reservoir= with
+=w = w_total / (m as f32 * selected_target.p_hat())=. The selected density is cached
+in =Reservoir::p_hat=. For already MIS-weighted mass, =finalize_mis(selected_target)=
+instead uses =w = w_total / selected_target.p_hat()= without dividing by =m= again.
+Because candidate generation and final shading run in separate
 passes, =integrator::shade_reservoir= re-evaluates the selected sample's
 unoccluded RGB contribution in the final pass and traces the single shadow
 visibility ray before returning =reservoir.w * selected.contribution=.
@@ -88,8 +90,22 @@ destination =TargetEvaluator=, re-evaluating destination =p_hat= and returning
 a =ShiftedReservoir= with merge weight =destination_p_hat * self.w * self.m as f32=
 (or zero outside destination support). This helper alone does not implement
 proposal-support checks, MIS normalization, reprojection, or neighbor selection.
-The temporal kernel conservatively requires identical voxel-face proposal
-hemispheres; it does not implement general cross-hemisphere reuse or spatial MIS.
+The temporal kernel uses =pairwise_canonical(canonical, previous)= and
+=pairwise_neighbor(previous, canonical)=, each returning a =ShiftedReservoir= for
+=ReservoirBuilder::merge=. They accept plain finalized =Reservoir= values.
+Each reservoir's cached =p_hat= must be evaluated at the same destination surface;
+history loading refreshes this cache without changing its source normalization =w=
+or recorded proposal hemisphere.
+
+The two-source balance functions are =b_i(y) = M_i q_i(y) / sum_j(M_j q_j(y))=,
+where =q_i(y) = max(N_i · y, 0) / pi= uses each source's recorded hemisphere.
+They are partition-of-unity MIS weights, not PDFs of the RIS-selected directions.
+Each merge mass is =b_i(y_i) * W_i * p_hat_current(y_i)=. Finalization divides
+their sum by the selected destination target only; =m= remains the combined
+candidate count. Identical hemispheres reduce to count-weighted reuse, while
+exclusive support gets full weight rather than being diluted by incompatible
+history. These helpers implement a single canonical/neighbor pair, not a complete
+multi-neighbor spatial MIS policy.
 
 =shader::kernels::temporal= and =shader::kernels::spatial= in
 =shader/src/kernels.rs= are the editing points for temporal and spatial reuse.
@@ -99,17 +115,37 @@ sampler, and a read-only input =Reservoir= slice. The fragment entry points
 (=main_fs_temporal= and =main_fs=, sharing =main_vs=) own the output buffer writes
 so neighbor reads in =spatial= are never in-place.
 
-=kernels::temporal= generates initial RIS and merges the reprojected history
-reservoir only when its recorded proposal normal exactly matches the current
-axis-aligned voxel-face normal. Projection is checked before integer conversion
-and buffer access. History radiance is sampled in the history sample's direction;
-after merging, final normalization samples the newly selected direction, even
-when all fresh candidates had zero weight. Compatible zero-weight history still
-counts toward =m=; incompatible history contributes neither weight nor count.
-Front-facing hits tag their output proposal hemisphere even when the selection
-is empty. =kernels::spatial= currently preserves this temporal reservoir unchanged.
-Visibility is evaluated at the current surface only, after reuse; no cached
-visibility or general disocclusion test is used.
+=integrator::initial_reservoir= returns a finalized =Reservoir= and records its
+axis-aligned proposal normal for front-facing hits, including empty selections.
+=kernels::temporal= checks reprojection and buffer bounds, loads history, and
+evaluates =previous.p_hat= in the previous sample's direction at the current
+surface. It then merges the canonical and previous samples separately with
+=pairwise_canonical= and =pairwise_neighbor=, using =TemporalReuse= RNG counters
+=0= and =1=. The selected sample is evaluated once more for =finalize_mis=.
+Tagged zero-weight history still participates in the balance function; absent or
+untagged history contributes neither mass nor count. Unlike normal-equality
+rejection, pairwise MIS also handles partially overlapping hemispheres.
+
+The shared reservoir API is:
+
+#+begin_src rust
+let mut canonical = initial_builder.finalize(initial_target);
+if hit.normal.dot(view) > 0.0 {
+    canonical.set_proposal_normal(hit.normal);
+}
+let mut previous = previous_reservoirs[index];
+previous.p_hat = target.evaluate(previous.sample(), history_incoming).p_hat();
+
+let mut builder = ReservoirBuilder::new();
+builder.merge(pairwise_canonical(canonical, previous), canonical_coin);
+builder.merge(pairwise_neighbor(previous, canonical), neighbor_coin);
+let mut result = builder.finalize_mis(target.evaluate(builder.sample, selected_incoming));
+result.proposal_normal = canonical.proposal_normal;
+#+end_src
+
+=kernels::spatial= currently preserves the temporal reservoir unchanged. Visibility
+is evaluated at the current surface only, after reuse; no cached visibility or
+general disocclusion test is used.
 
 =shader::motion::camera_motion= computes =MotionVector { delta: Vec2, valid: bool }=
 from the static world-space hit and current physical pixel center =frag_coord.xy=
@@ -132,7 +168,7 @@ use spirv_std::glam::UVec2;
 let extent = UVec2::new(camera.viewport.y as u32, camera.viewport.z as u32);
 
 if let Some(previous_pixel) = motion.previous_pixel(pixel, extent) {
-    // Load history at previous_pixel, then check its proposal hemisphere.
+    // Load history at previous_pixel, then refresh its target at the current surface.
 }
 #+end_src
 
@@ -141,7 +177,8 @@ if let Some(previous_pixel) = motion.previous_pixel(pixel, extent) {
 ping-pong state. =Reservoir= is a 32-byte =#[repr(C)]= =Pod=/=Zeroable= record
 (=direction: [f32; 3]=, =w: f32=, =m: u32=, =sample_kind: u32= with =0= empty
 and =1= environment, =proposal_normal: u32= encoding the six signed axis normals
-with zero meaning unavailable, and =padding: u32=). The buffer pair still costs
+with zero meaning unavailable, and =p_hat: f32= caching the selected target density).
+The buffer pair still costs
 64 bytes/pixel (=2 * width * height * 32= bytes total). In =ReSTIR DI= mode,
 each frame records two distinct render passes in the same command encoder and
 submission:

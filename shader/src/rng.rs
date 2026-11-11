@@ -9,6 +9,7 @@ pub enum RngStream {
     SamplePicking = 0,
     SampleMerging = 1,
     TemporalReuse = 2,
+    SpatialReuse = 3,
 }
 
 #[inline]
