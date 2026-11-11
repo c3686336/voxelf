@@ -35,6 +35,7 @@ pub fn temporal(
         let index = (previous_pixel.y * extent.x + previous_pixel.x) as usize;
         if index < previous_reservoirs.len() {
             let mut previous = previous_reservoirs[index];
+            previous.cap_m();
             if initial.proposal_normal != 0 && previous.m > 0 && previous.proposal_normal != 0 {
                 let history_incoming = match previous.sample() {
                     LightSample::Environment(light) => environment_radiance(environment, sampler, light),

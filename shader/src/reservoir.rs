@@ -1,5 +1,7 @@
 use spirv_std::glam::Vec3;
 
+const MAX_CANDIDATES: u32 = 20;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LightSample {
     Environment(Vec3),
@@ -181,6 +183,10 @@ impl Reservoir {
             w: 0.0,
             m: self.m,
         }
+    }
+
+    pub fn cap_m(&mut self) {
+        self.m = u32::min(MAX_CANDIDATES, self.m);
     }
 }
 
