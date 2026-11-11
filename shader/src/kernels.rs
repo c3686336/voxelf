@@ -41,7 +41,8 @@ pub fn temporal(
         return canonical;
     }
     let source = &previous_pixels[index];
-    if source.surface.valid == 0 || source.reservoir.m == 0 {
+    let normal_diff = Vec3::from_array(source.surface.normal).dot(Vec3::from_array(surface.normal));
+    if normal_diff > 0.9 || source.surface.valid == 0 || source.reservoir.m == 0 {
         return canonical;
     }
 
