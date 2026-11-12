@@ -20,8 +20,34 @@ pub(super) struct RaymarchPass {
     camera_buffer: wgpu::Buffer,
     current_camera: Option<CameraData>,
     previous_camera: Option<CameraData>,
+    reuse_settings: Option<ReuseSettings>,
     constants_buffer: wgpu::Buffer,
     vertex_buffer: wgpu::Buffer,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ReuseSettings {
+    samples_per_pixel: u32,
+    target_lod: f32,
+    target_environment: u32,
+    spatial_radius: f32,
+    spatial_neighbors: u32,
+    temporal_reuse: u32,
+    history_cap: u32,
+}
+
+impl From<&shader::RenderParams> for ReuseSettings {
+    fn from(constants: &shader::RenderParams) -> Self {
+        Self {
+            samples_per_pixel: constants.samples_per_pixel,
+            target_lod: constants.target_lod,
+            target_environment: constants.target_environment,
+            spatial_radius: constants.spatial_radius,
+            spatial_neighbors: constants.spatial_neighbors,
+            temporal_reuse: constants.temporal_reuse,
+            history_cap: constants.history_cap,
+        }
+    }
 }
 
 struct ReservoirHistory {
@@ -97,7 +123,9 @@ impl RaymarchPass {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(48),
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<shader::RenderParams>() as u64,
+                        ),
                     },
                     count: None,
                 },
@@ -169,7 +197,7 @@ impl RaymarchPass {
         });
         let constants_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Render constants"),
-            size: 48,
+            size: std::mem::size_of::<shader::RenderParams>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -204,6 +232,7 @@ impl RaymarchPass {
             camera_buffer,
             current_camera: None,
             previous_camera: None,
+            reuse_settings: None,
             constants_buffer,
             vertex_buffer,
         })
@@ -342,6 +371,11 @@ impl RaymarchPass {
         constants: shader::RenderParams,
     ) {
         self.renderer = constants.renderer;
+        let reuse_settings = ReuseSettings::from(&constants);
+        if self.reuse_settings != Some(reuse_settings) {
+            self.previous_camera = None;
+            self.reuse_settings = Some(reuse_settings);
+        }
         let extend = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
         self.current_camera = Some([
             extend(camera.origin),

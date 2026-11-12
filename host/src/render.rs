@@ -45,6 +45,12 @@ pub struct RenderSettings {
     pub renderer: RendererMode,
     pub material: Material,
     pub samples_per_pixel: u32,
+    pub target_lod: f32,
+    pub target_environment: bool,
+    pub spatial_radius: f32,
+    pub spatial_neighbors: u32,
+    pub temporal_reuse: bool,
+    pub history_cap: u32,
 }
 
 impl Default for RenderSettings {
@@ -54,6 +60,12 @@ impl Default for RenderSettings {
             renderer: RendererMode::Reference,
             material: Material::default(),
             samples_per_pixel: 16,
+            target_lod: 3.0,
+            target_environment: true,
+            spatial_radius: 16.0,
+            spatial_neighbors: 4,
+            temporal_reuse: false,
+            history_cap: 20,
         }
     }
 }

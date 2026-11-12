@@ -22,7 +22,7 @@ The GUI reports GPU timing when the adapter supports timestamp queries. ReSTIR
 shows temporal and spatial pass durations separately, plus their total span
 (including inter-pass synchronization). Reference and Albedo show one draw
 duration. Latest values and rolling statistics cover up to 240 samples and reset
-when the renderer mode changes.
+when the renderer mode, candidate count, target controls, or reuse controls change.
 Set =WGPU_BACKEND=vulkan= or =WGPU_BACKEND=gl= to select a native backend
 explicitly when diagnosing adapter or presentation support.
 
@@ -77,6 +77,31 @@ The source normal, view direction, albedo, metallic and roughness are preserved
 alongside it in =SurfaceData=. Cross-target evaluation uses this snapshot, not
 the destination's material or a cosine-proposal approximation. Visibility is
 checked at the current surface after both reuse passes.
+
+** Target environment resolution
+
+The environment is one =Rgba16Float= texture with a mip chain generated on upload
+using wgpu's linear-filtered =TextureBlitter=. No separate target texture or
+custom minification filter is used.
+
+=target_environment_radiance= uses =Target environment LOD= from the ReSTIR GUI
+(default 3, with fractional LODs supported) for fresh RIS, temporal/spatial
+cross-targets, cached source =p_hat= and reservoir normalization. Uncheck
+=Evaluate environment in target= to skip environment lookup and spherical UV
+evaluation entirely: the target then uses unit incoming radiance, retaining only
+BRDF and cosine. The LOD slider is disabled while environment evaluation is off.
+
+=environment_radiance= always samples LOD 0 for final ReSTIR lighting, Reference
+rendering and sky shading. Both use the same texture and sampler; small textures
+use normal sampler LOD clamping. Changing either target setting invalidates
+temporal history before its next use so cached targets from different settings
+are not mixed. Headless captures expose the same =target_lod= and
+=target_environment= options in =RenderSettings=. The shared render uniform is
+80 bytes, including explicit scalar padding.
+
+The final RGB contribution is multiplied by the reservoir weight without
+renormalizing against a full-resolution target. Proposal PDFs and MIS formulas
+are unchanged.
 
 ** Reservoir weights
 
@@ -146,15 +171,50 @@ sampler, and a read-only input =ReusePixel= slice. The fragment entry points
 (=main_fs_temporal= and =main_fs=, sharing =main_vs=) own the output buffer writes
 so neighbor reads in =spatial= are never in-place.
 
+** Reuse controls
+
+ReSTIR exposes =Spatial neighbors= (0–16 attempts), =Spatial radius= (0–128
+physical pixels), =Temporal reuse=, and =Temporal history cap= (1–256 candidates)
+in the GUI. Zero neighbors or zero radius disables spatial resampling.
+The temporal checkbox disables history reuse, not the fresh-RIS/primary-hit pass;
+the capture API also accepts a zero history cap to disable history reuse.
+=Samples per pixel= controls the number of fresh initial RIS candidates.
+
+The equivalent =RenderSettings= fields are =spatial_neighbors=,
+=spatial_radius=, =temporal_reuse= and =history_cap=. Candidate, target, or reuse
+setting changes invalidate temporal camera history without reallocating buffers.
+The GUI panel scrolls on small windows, and its timing statistics reset when
+these controls change rather than mixing measurements from different presets.
+
+Current balanced defaults are 16 fresh candidates, 4 spatial attempts, radius
+16 pixels, target environment enabled at LOD 3, temporal history reuse disabled,
+and history cap 20. Use 32 candidates with the same reuse settings for lower
+noise. Temporal is disabled provisionally because the existing normal-rejection
+policy rejects aligned surfaces; this does not remove the initial/geometry pass.
+
+These choices were measured on Intel Graphics (LNL), Mesa 26.2.5 Vulkan, using
+the supplied HDR/depth-7 scene at 640×480 in wide and close static views with
+the default red dielectric material. The 28-preset sweep used 128 measured
+GPU frames per preset/view, interleaved old-preset controls, and geometry-only
+image error against an 8192-spp Reference estimate. The balanced preset retained
+the old preset's image quality; 32 candidates gave the best measured time×MSE
+tradeoff. Large radii, very coarse target mips and environment-free targets were
+poor tradeoffs here. No temporal history was accepted in the sampled diagnostic
+frames, so the sweep does not establish a preferred history cap or predict
+camera-motion/GI performance.
+Detailed parameter matrices, timings, quality measurements and limitations are
+in [[file:BENCHMARKS.md][BENCHMARKS.md]].
+
 ** Temporal pass
 
 1. =integrator::initial_reservoir= generates this pixel's fresh candidates and
    returns the finalized canonical reservoir.
-2. Reproject the current hit into the previous camera and check pixel/buffer
-   bounds. Missing or invalid source-surface history returns canonical unchanged.
+2. If history reuse is disabled, return canonical unchanged. Otherwise reproject
+   the current hit into the previous camera and check pixel/buffer bounds.
+   Missing or invalid source-surface history returns canonical unchanged.
 3. Load the previous frame's final reservoir and its shading snapshot. Cap its
-   =m= to 20 candidates before either MIS term; do not rescale =w=. This remains
-   an absolute candidate cap, not a 20-frame cap.
+   =m= to =history_cap= (default 20) before either MIS term; do not rescale =w=.
+   This remains an absolute candidate cap, not a frame count.
 4. Evaluate the two cross-targets using the current surface and historical
    surface, including the historical view and material. Do not overwrite the
    previous reservoir's source-local =p_hat=.
@@ -196,8 +256,8 @@ let result = builder.finalize_mis(selected_target);
 
 1. The canonical source is this pixel's temporal reservoir and stored surface.
    The entire temporal input buffer is immutable.
-2. Attempt =SPATIAL_SAMPLES = 5= locations uniformly in a disk of
-   =SPATIAL_RADIUS = 30= physical pixels around the current pixel center.
+2. Attempt up to =spatial_neighbors= locations (maximum 16) uniformly in a disk
+   of =spatial_radius= physical pixels around the current pixel center.
    Reject offscreen/nonfinite coordinates before integer conversion, self,
    duplicate pixels, and sources without valid shading data or candidate count.
    Valid zero-weight/empty-selected sources remain eligible.
@@ -256,7 +316,7 @@ stride unchanged. Neither texture nor sampler handles enter these records.
 The buffer pair costs 160 bytes/pixel (=2 * width * height * 80= bytes total).
 Device storage-binding and buffer-size limits are validated using this larger
 stride, so the maximum supported extent may be lower than for reservoir-only
-storage. Bindings and pass count are unchanged. In =ReSTIR DI= mode, one encoder
+storage. Reservoir bindings and pass count are unchanged. In =ReSTIR DI= mode, one encoder
 and submission record:
 
 1. =main_fs_temporal= traces the primary ray, reads the previous frame's final

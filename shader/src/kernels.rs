@@ -4,15 +4,14 @@ use spirv_std::Sampler;
 
 use crate::{CameraData, Hit, RenderParams, SvodagView, integrator};
 use crate::motion::MotionVector;
-use crate::integrator::{ReusePixel, SurfaceData, environment_radiance};
+use crate::integrator::{ReusePixel, SurfaceData, target_environment_radiance};
 use crate::reservoir::{
     LightSample, Reservoir, ReservoirBuilder, TargetEvaluation, TargetEvaluator,
     pairwise_canonical, pairwise_neighbor,
 };
 use crate::rng;
 
-const SPATIAL_SAMPLES: u32 = 5;
-const SPATIAL_RADIUS: f32 = 30.0;
+pub const MAX_SPATIAL_NEIGHBORS: u32 = 16;
 
 /// Fresh RIS plus one reprojected source using target-based defensive pairwise MIS.
 pub fn temporal(
@@ -28,6 +27,9 @@ pub fn temporal(
     previous_pixels: &[ReusePixel],
 ) -> Reservoir {
     let canonical = integrator::initial_reservoir(hit, view, pixel, constants, environment, sampler);
+    if constants.temporal_reuse == 0 || constants.history_cap == 0 {
+        return canonical;
+    }
     let surface = SurfaceData::new(hit, view, constants);
     if !surface.is_reusable() {
         return canonical;
@@ -49,13 +51,13 @@ pub fn temporal(
     let target = surface.shading_point();
     let source_target = source.surface.shading_point();
     let mut previous = source.reservoir;
-    previous.cap_m();
+    previous.cap_m(constants.history_cap);
     let canonical_incoming = match canonical.sample() {
-        LightSample::Environment(light) => environment_radiance(environment, sampler, light),
+        LightSample::Environment(light) => target_environment_radiance(environment, sampler, light, constants),
         LightSample::None => Vec3::ZERO,
     };
     let previous_incoming = match previous.sample() {
-        LightSample::Environment(light) => environment_radiance(environment, sampler, light),
+        LightSample::Environment(light) => target_environment_radiance(environment, sampler, light, constants),
         LightSample::None => Vec3::ZERO,
     };
     // Source caches remain source evaluations. Only the two cross-targets are new.
@@ -99,12 +101,12 @@ pub fn spatial(
     let current_index = (pixel.y * extent.x + pixel.x) as usize;
     let current = &temporal_pixels[current_index];
     let canonical = current.reservoir;
-    if !current.surface.is_reusable() {
+    if constants.spatial_neighbors == 0 || constants.spatial_radius <= 0.0 || !current.surface.is_reusable() {
         return canonical;
     }
     // Confidence Cn must be known before streaming any neighbor MIS term.
     let (indices, count, neighbor_m) = spatial_neighbor_indices(
-        pixel, extent, constants.seed, temporal_pixels,
+        pixel, extent, constants.seed, temporal_pixels, constants.spatial_radius, constants.spatial_neighbors,
     );
     if count == 0 {
         return canonical;
@@ -112,7 +114,7 @@ pub fn spatial(
 
     let target = current.surface.shading_point();
     let canonical_incoming = match canonical.sample() {
-        LightSample::Environment(light) => environment_radiance(environment, sampler, light),
+        LightSample::Environment(light) => target_environment_radiance(environment, sampler, light, constants),
         LightSample::None => Vec3::ZERO,
     };
     let mut builder = ReservoirBuilder::new();
@@ -122,7 +124,7 @@ pub fn spatial(
         let source = &temporal_pixels[indices[neighbor_index] as usize];
         let neighbor = source.reservoir;
         let neighbor_incoming = match neighbor.sample() {
-            LightSample::Environment(light) => environment_radiance(environment, sampler, light),
+            LightSample::Environment(light) => target_environment_radiance(environment, sampler, light, constants),
             LightSample::None => Vec3::ZERO,
         };
         let neighbor_evaluation = target.evaluate(neighbor.sample(), neighbor_incoming);
@@ -166,15 +168,17 @@ fn spatial_neighbor_indices(
     extent: UVec2,
     seed: u32,
     pixels: &[ReusePixel],
-) -> ([u32; SPATIAL_SAMPLES as usize], usize, u32) {
+    radius: f32,
+    neighbors: u32,
+) -> ([u32; MAX_SPATIAL_NEIGHBORS as usize], usize, u32) {
     let current_index = (pixel.y * extent.x + pixel.x) as usize;
     let origin = pixel.as_vec2() + Vec2::splat(0.5);
-    let mut indices = [u32::MAX; SPATIAL_SAMPLES as usize];
+    let mut indices = [u32::MAX; MAX_SPATIAL_NEIGHBORS as usize];
     let mut count = 0;
     let mut total_m = 0;
-    for sample_index in 0..SPATIAL_SAMPLES {
+    for sample_index in 0..neighbors.min(MAX_SPATIAL_NEIGHBORS) {
         let u = rng::sample_2d(pixel, seed, rng::merge_counter(rng::RngStream::SpatialPick, sample_index));
-        let (position, _) = integrator::sample_disc(origin, SPATIAL_RADIUS, u);
+        let (position, _) = integrator::sample_disc(origin, radius, u);
         let Some(index) = spatial_neighbor_index(position, extent) else {
             continue;
         };

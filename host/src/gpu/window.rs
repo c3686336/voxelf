@@ -49,6 +49,12 @@ pub struct WgpuRenderer {
     material: Material,
     renderer: RendererMode,
     samples_per_pixel: u32,
+    target_lod: f32,
+    target_environment: bool,
+    spatial_radius: f32,
+    spatial_neighbors: u32,
+    temporal_reuse: bool,
+    history_cap: u32,
     seed: u32,
 }
 
@@ -70,6 +76,12 @@ impl WgpuRenderer {
             material: Material::default(),
             renderer: RendererMode::Reference,
             samples_per_pixel: 16,
+            target_lod: 3.0,
+            target_environment: true,
+            spatial_radius: 16.0,
+            spatial_neighbors: 4,
+            temporal_reuse: false,
+            history_cap: 20,
             seed: 0,
         })
     }
@@ -158,6 +170,8 @@ impl WgpuRenderer {
         let output = state.egui_context.run(raw_input, |ctx| {
             egui::Window::new("Voxelf")
                 .default_pos([12.0, 12.0])
+                .max_height((ctx.screen_rect().height() - 24.0).max(1.0))
+                .vscroll(true)
                 .show(ctx, |ui| {
                     ui.heading("Voxelf");
                     ui.label(format!("SVoDAG depth: {}", self.svodag_depth));
@@ -179,8 +193,62 @@ impl WgpuRenderer {
                     );
                     ui.radio_value(&mut self.renderer, RendererMode::RestirDI, "ReSTIR DI");
                     ui.radio_value(&mut self.renderer, RendererMode::Albedo, "Albedo debug");
+                    let mut settings_changed = ui
+                        .add(
+                            egui::Slider::new(&mut self.samples_per_pixel, 1..=1024)
+                                .text("Samples per pixel"),
+                        )
+                        .changed();
+                    if self.renderer == RendererMode::RestirDI {
+                        settings_changed |= ui
+                            .checkbox(
+                                &mut self.target_environment,
+                                "Evaluate environment in target",
+                            )
+                            .changed();
+                        let max_lod = extent[0].max(extent[1]).ilog2() as f32;
+                        settings_changed |= ui
+                            .add_enabled(
+                                self.target_environment,
+                                egui::Slider::new(&mut self.target_lod, 0.0..=max_lod)
+                                    .text("Target environment LOD"),
+                            )
+                            .changed();
+                        settings_changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.spatial_neighbors,
+                                    0..=shader::kernels::MAX_SPATIAL_NEIGHBORS,
+                                )
+                                .text("Spatial neighbors"),
+                            )
+                            .on_hover_text(
+                                "Neighbor count is the number of attempts; rejected, duplicate, \
+                                 and self sources reduce the accepted count. Zero disables spatial reuse.",
+                            )
+                            .changed();
+                        settings_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.spatial_radius, 0.0..=128.0)
+                                    .text("Spatial radius (physical pixels)"),
+                            )
+                            .changed();
+                        settings_changed |= ui
+                            .checkbox(&mut self.temporal_reuse, "Temporal reuse")
+                            .changed();
+                        settings_changed |= ui
+                            .add_enabled(
+                                self.temporal_reuse,
+                                egui::Slider::new(&mut self.history_cap, 1..=256)
+                                    .text("Temporal history cap"),
+                            )
+                            .changed();
+                    }
                     if let Some(timing) = &mut state.timing {
                         timing.history.set_renderer(self.renderer);
+                        if settings_changed {
+                            timing.history.reset();
+                        }
                         if let Some(summary) = timing.history.summary() {
                             if let Some(temporal) = summary.temporal {
                                 ui.label(format!(
@@ -215,7 +283,6 @@ impl WgpuRenderer {
                     } else {
                         ui.label("GPU timing: unavailable (timestamp queries unsupported)");
                     }
-                    ui.add(egui::Slider::new(&mut self.samples_per_pixel, 1..=1024).text("Samples per pixel"));
                     ui.separator();
                     ui.heading("Material");
                     ui.horizontal(|ui| {
@@ -246,22 +313,25 @@ impl WgpuRenderer {
                 delta,
             );
         }
-        state.raymarch.write_frame(
-            &state.context,
-            camera,
-            shader::RenderParams::new(
-                self.svodag_depth,
-                root,
-                self.material.linear_albedo(),
-                self.material.metallic,
-                self.material.roughness,
-                !state.config.format.is_srgb(),
-                self.renderer,
-                self.samples_per_pixel,
-                self.seed,
-                false,
-            ),
+        let mut constants = shader::RenderParams::new(
+            self.svodag_depth,
+            root,
+            self.material.linear_albedo(),
+            self.material.metallic,
+            self.material.roughness,
+            !state.config.format.is_srgb(),
+            self.renderer,
+            self.samples_per_pixel,
+            self.seed,
+            false,
         );
+        constants.target_lod = self.target_lod;
+        constants.target_environment = u32::from(self.target_environment);
+        constants.spatial_radius = self.spatial_radius;
+        constants.spatial_neighbors = self.spatial_neighbors;
+        constants.temporal_reuse = u32::from(self.temporal_reuse);
+        constants.history_cap = self.history_cap;
+        state.raymarch.write_frame(&state.context, camera, constants);
         let mut encoder =
             state
                 .context
@@ -574,9 +644,13 @@ impl GpuTimingHistory {
     fn set_renderer(&mut self, renderer: RendererMode) {
         if renderer != self.renderer {
             self.renderer = renderer;
-            self.next = 0;
-            self.count = 0;
+            self.reset();
         }
+    }
+
+    fn reset(&mut self) {
+        self.next = 0;
+        self.count = 0;
     }
 
     fn push(&mut self, sample: GpuTimingSample) {

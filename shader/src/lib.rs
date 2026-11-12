@@ -51,6 +51,14 @@ pub struct RenderParams {
     pub samples_per_pixel: u32,
     pub seed: u32,
     pub linear_output: u32,
+    pub target_lod: f32,
+    pub target_environment: u32,
+    pub spatial_radius: f32,
+    pub spatial_neighbors: u32,
+    pub temporal_reuse: u32,
+    pub history_cap: u32,
+    pub _padding0: u32,
+    pub _padding1: u32,
 }
 
 impl RenderParams {
@@ -79,6 +87,14 @@ impl RenderParams {
             samples_per_pixel,
             seed,
             linear_output: linear_output as u32,
+            target_lod: 3.0,
+            target_environment: 1,
+            spatial_radius: 16.0,
+            spatial_neighbors: 4,
+            temporal_reuse: 0,
+            history_cap: 20,
+            _padding0: 0,
+            _padding1: 0,
         }
     }
 }
@@ -482,7 +498,11 @@ pub fn main_fs_temporal(
     let reuse_pixel = if constants.renderer == RendererMode::RestirDI {
         let (hit, ray_direction) = primary_hit(uv, &camera, constants, svodag);
         let reservoir = if hit.found {
-            let motion = motion::camera_motion(hit.position, vec2(frag_coord.x, frag_coord.y), &camera, &previous_camera);
+            let motion = if constants.temporal_reuse != 0 && constants.history_cap != 0 {
+                motion::camera_motion(hit.position, vec2(frag_coord.x, frag_coord.y), &camera, &previous_camera)
+            } else {
+                motion::MotionVector::INVALID
+            };
             kernels::temporal(
                 hit, -ray_direction, pixel, motion, &camera, constants, svodag,
                 environment, environment_sampler, previous_reservoirs,

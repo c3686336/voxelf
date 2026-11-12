@@ -140,6 +140,8 @@ impl EnvironmentMap {
         let bytes_per_row = extent[0]
             .checked_mul(8)
             .context("Environment row size overflow")?;
+        let mip_level_count = extent[0].max(extent[1]).ilog2() + 1;
+        let format = wgpu::TextureFormat::Rgba16Float;
         let texture = context.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Environment radiance"),
             size: wgpu::Extent3d {
@@ -147,11 +149,13 @@ impl EnvironmentMap {
                 height: extent[1],
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         context.queue.write_texture(
@@ -169,6 +173,28 @@ impl EnvironmentMap {
             },
             texture.size(),
         );
+        if mip_level_count > 1 {
+            let blitter = wgpu::util::TextureBlitterBuilder::new(&context.device, format)
+                .sample_type(wgpu::FilterMode::Linear)
+                .build();
+            let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Environment mipmaps"),
+            });
+            let mut previous = texture.create_view(&wgpu::TextureViewDescriptor {
+                mip_level_count: Some(1),
+                ..Default::default()
+            });
+            for level in 1..mip_level_count {
+                let next = texture.create_view(&wgpu::TextureViewDescriptor {
+                    base_mip_level: level,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                });
+                blitter.copy(&context.device, &mut encoder, &previous, &next);
+                previous = next;
+            }
+            context.queue.submit([encoder.finish()]);
+        }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = context.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Environment sampler"),
@@ -177,6 +203,7 @@ impl EnvironmentMap {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         Ok(Self {

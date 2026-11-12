@@ -164,11 +164,32 @@ pub fn sample_disc(origin: Vec2, radius: f32, u: Vec2) -> (Vec2, f32) {
 }
 
 pub fn environment_radiance(environment: &Image2d, sampler: &Sampler, direction: Vec3) -> Vec3 {
+    environment_radiance_at_lod(environment, sampler, direction, 0.0)
+}
+
+pub fn target_environment_radiance(
+    environment: &Image2d,
+    sampler: &Sampler,
+    direction: Vec3,
+    constants: &RenderParams,
+) -> Vec3 {
+    if constants.target_environment == 0 {
+        return Vec3::ONE;
+    }
+    environment_radiance_at_lod(environment, sampler, direction, constants.target_lod)
+}
+
+fn environment_radiance_at_lod(
+    environment: &Image2d,
+    sampler: &Sampler,
+    direction: Vec3,
+    lod: f32,
+) -> Vec3 {
     let uv = vec2(
         0.5 + direction.z.atan2(direction.x) / TAU,
         0.5 - direction.y.clamp(-1.0, 1.0).asin() / PI,
     );
-    let value: spirv_std::glam::Vec4 = environment.sample_by_lod(*sampler, uv, 0.0);
+    let value: spirv_std::glam::Vec4 = environment.sample_by_lod(*sampler, uv, lod);
     vec3(value.x, value.y, value.z).max(Vec3::ZERO)
 }
 
@@ -236,7 +257,7 @@ pub fn initial_reservoir(
 
         let coin = rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::SampleMerging, sample_index));
         let sample = LightSample::Environment(light);
-        let incoming = environment_radiance(environment, sampler, light);
+        let incoming = target_environment_radiance(environment, sampler, light, constants);
         let evaluation = target.evaluate(sample, incoming);
         if reservoir_builder.update(sample, evaluation.candidate_weight(pdf), coin) {
             selected = evaluation;

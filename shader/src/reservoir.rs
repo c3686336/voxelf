@@ -1,7 +1,5 @@
 use spirv_std::glam::Vec3;
 
-const MAX_CANDIDATES: u32 = 20;
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LightSample {
     Environment(Vec3),
@@ -143,8 +141,8 @@ impl Reservoir {
         }
     }
 
-    pub fn cap_m(&mut self) {
-        self.m = u32::min(MAX_CANDIDATES, self.m);
+    pub fn cap_m(&mut self, max: u32) {
+        self.m = u32::min(max, self.m);
     }
 }
 
@@ -595,10 +593,10 @@ mod tests {
     }
 
     #[test]
-    fn history_cap_remains_absolute_twenty_without_rescaling_weight() {
+    fn history_cap_changes_only_confidence() {
         let mut reservoir = source(LightSample::Environment(Vec3::X), 7.0, 99, 3.0);
-        reservoir.cap_m();
-        assert_eq!(reservoir.m, 20);
+        reservoir.cap_m(13);
+        assert_eq!(reservoir.m, 13);
         assert_eq!(reservoir.w, 7.0);
         assert_eq!(reservoir.p_hat, 3.0);
     }
