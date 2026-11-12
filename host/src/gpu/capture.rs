@@ -95,28 +95,10 @@ impl WgpuCapture {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut constants = shader::RenderParams::new(
-            depth,
-            root,
-            settings.material.albedo,
-            settings.material.metallic,
-            settings.material.roughness,
-            false,
-            settings.renderer,
-            settings.samples_per_pixel,
-            0,
-            true,
-        );
-        constants.target_lod = settings.target_lod;
-        constants.target_environment = u32::from(settings.target_environment);
-        constants.spatial_radius = settings.spatial_radius;
-        constants.spatial_neighbors = settings.spatial_neighbors;
-        constants.temporal_reuse = u32::from(settings.temporal_reuse);
-        constants.history_cap = settings.history_cap;
         raymarch_pass.write_frame(
             &context,
             settings.camera,
-            constants,
+            settings.shader_params(depth, root, false, 0, true),
         );
         let (map_sender, map_receiver) = mpsc::sync_channel(1);
         Ok(Self {

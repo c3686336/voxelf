@@ -187,23 +187,64 @@ The GUI panel scrolls on small windows, and its timing statistics reset when
 these controls change rather than mixing measurements from different presets.
 
 Current balanced defaults are 16 fresh candidates, 4 spatial attempts, radius
-16 pixels, target environment enabled at LOD 3, temporal history reuse disabled,
-and history cap 20. Use 32 candidates with the same reuse settings for lower
-noise. Temporal is disabled provisionally because the existing normal-rejection
-policy rejects aligned surfaces; this does not remove the initial/geometry pass.
+16 pixels, target environment enabled at LOD 1.5, temporal history reuse enabled,
+and history cap 20. Actual shading and sky still use environment LOD 0.
+Use target LOD 0 for the measured higher-quality variant.
 
-These choices were measured on Intel Graphics (LNL), Mesa 26.2.5 Vulkan, using
-the supplied HDR/depth-7 scene at 640×480 in wide and close static views with
-the default red dielectric material. The 28-preset sweep used 128 measured
-GPU frames per preset/view, interleaved old-preset controls, and geometry-only
-image error against an 8192-spp Reference estimate. The balanced preset retained
-the old preset's image quality; 32 candidates gave the best measured time×MSE
-tradeoff. Large radii, very coarse target mips and environment-free targets were
-poor tradeoffs here. No temporal history was accepted in the sampled diagnostic
-frames, so the sweep does not establish a preferred history cap or predict
-camera-motion/GI performance.
-Detailed parameter matrices, timings, quality measurements and limitations are
-in [[file:BENCHMARKS.md][BENCHMARKS.md]].
+The corrected normal rejection accepts aligned static history. The rerun
+measured 100% acceptance among eligible pixels in both views. At the matched
+16-candidate/LOD-3 settings, temporal reuse lowered individual-frame error about
+17%, but left the measured 16-frame-average error essentially unchanged.
+Larger history caps improved individual frames while sometimes worsening the
+averaged image; cap 20 remains the conservative choice.
+
+The 35 measured configurations used Intel Graphics (LNL), Mesa 26.2.5 Vulkan,
+the supplied HDR/depth-7 scene, 640×480 wide and close static views, and the red
+dielectric material. Each preset/view had 128 timed GPU frames, paired controls,
+and geometry-only quality measurements against an 8192-spp Reference estimate.
+With history enabled, target LOD 1.5 reduced mean16 error about 27%/21% versus
+LOD 3 for approximately 3%/1% more paired GPU time. Camera motion, disocclusion,
+other scenes/materials, and GI were not measured.
+Full parameters, results, rerun commands, and limitations are in
+[[file:BENCHMARKS.md][BENCHMARKS.md]].
+
+** Reproducible benchmark
+
+Run the full parameter sweep, or use reduced budgets to check the pipeline:
+
+#+begin_src sh
+cargo run --bin benchmark
+cargo run --bin benchmark -- --quick
+#+end_src
+
+Each run creates a unique directory under =target/benchmarks/= containing
+=report.md=, aggregate =results.csv=, and per-frame =timings.csv=. Existing result
+files are never overwritten. Quick results are smoke checks, not a basis for
+choosing defaults.
+
+Select a subset, output directory, resolution, or HDR map without editing code:
+
+#+begin_src sh
+cargo run --bin benchmark -- --list-presets
+cargo run --bin benchmark -- --preset c16_n4 --preset temporal_c16_cap20 --output target/benchmarks/my-comparison
+cargo run --bin benchmark -- --help
+#+end_src
+
+The old parameter preset is always included as a paired timing control. The
+runner uses production render passes, settings conversion, and typed history
+readbacks; there are no copied renderers or private-source includes.
+Sources remain in =host/src/gpu/benchmark/= and =host/src/bin/benchmark.rs=.
+
+Retained GPU regressions are opt-in; ordinary CPU tests need no adapter:
+
+#+begin_src sh
+cargo test -p voxelf --lib gpu::benchmark -- --include-ignored --test-threads=1
+cargo test -p voxelf --bin benchmark
+#+end_src
+
+The GPU checks exercise aligned-normal temporal acceptance, confidence bounds,
+history reset/disable, zero-radius/zero-neighbor spatial disable, padded image
+readback, and one-candidate RIS against Reference across target modes.
 
 ** Temporal pass
 
@@ -222,9 +263,9 @@ in [[file:BENCHMARKS.md][BENCHMARKS.md]].
    retained selected target. Store the current surface snapshot and primary-ray
    distance with the result.
 
-The existing temporal rejection policy is unchanged: it rejects a historical
-surface when its normal dot product with the current normal is greater than
-=0.9=. This rejects aligned normals, rather than rejecting dissimilar normals.
+Temporal history rejects a source when its normal dot product with the current
+normal is =<= 0.9=. Aligned static surfaces therefore retain history. The retained
+GPU regression checks this behavior, history caps, and disabled-reuse paths.
 
 The shared streaming pattern is:
 

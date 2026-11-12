@@ -1,7 +1,7 @@
 use super::context::GpuContext;
 use super::pass::RaymarchPass;
 use super::resources::SceneResources;
-use crate::render::{CameraView, RendererMode};
+use crate::render::{CameraView, RenderSettings, RendererMode};
 use anyhow::{Context, Result};
 use shader::SvoIndex;
 use std::ops::Range;
@@ -76,11 +76,11 @@ impl WgpuRenderer {
             material: Material::default(),
             renderer: RendererMode::Reference,
             samples_per_pixel: 16,
-            target_lod: 3.0,
+            target_lod: 1.5,
             target_environment: true,
             spatial_radius: 16.0,
             spatial_neighbors: 4,
-            temporal_reuse: false,
+            temporal_reuse: true,
             history_cap: 20,
             seed: 0,
         })
@@ -313,25 +313,29 @@ impl WgpuRenderer {
                 delta,
             );
         }
-        let mut constants = shader::RenderParams::new(
-            self.svodag_depth,
-            root,
-            self.material.linear_albedo(),
-            self.material.metallic,
-            self.material.roughness,
-            !state.config.format.is_srgb(),
-            self.renderer,
-            self.samples_per_pixel,
-            self.seed,
-            false,
+        let settings = RenderSettings {
+            camera,
+            renderer: self.renderer,
+            material: crate::render::Material {
+                albedo: self.material.linear_albedo(),
+                metallic: self.material.metallic,
+                roughness: self.material.roughness,
+            },
+            samples_per_pixel: self.samples_per_pixel,
+            target_lod: self.target_lod,
+            target_environment: self.target_environment,
+            spatial_radius: self.spatial_radius,
+            spatial_neighbors: self.spatial_neighbors,
+            temporal_reuse: self.temporal_reuse,
+            history_cap: self.history_cap,
+        };
+        state.raymarch.write_frame(
+            &state.context,
+            camera,
+            settings.shader_params(
+                self.svodag_depth, root, !state.config.format.is_srgb(), self.seed, false,
+            ),
         );
-        constants.target_lod = self.target_lod;
-        constants.target_environment = u32::from(self.target_environment);
-        constants.spatial_radius = self.spatial_radius;
-        constants.spatial_neighbors = self.spatial_neighbors;
-        constants.temporal_reuse = u32::from(self.temporal_reuse);
-        constants.history_cap = self.history_cap;
-        state.raymarch.write_frame(&state.context, camera, constants);
         let mut encoder =
             state
                 .context

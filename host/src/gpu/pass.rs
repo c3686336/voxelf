@@ -51,7 +51,7 @@ impl From<&shader::RenderParams> for ReuseSettings {
 }
 
 struct ReservoirHistory {
-    _buffers: [wgpu::Buffer; 2],
+    buffers: [wgpu::Buffer; 2],
     bind_groups: [wgpu::BindGroup; 2],
 }
 
@@ -311,7 +311,7 @@ impl RaymarchPass {
             })
         });
         ReservoirHistory {
-            _buffers: buffers,
+            buffers,
             bind_groups,
         }
     }
@@ -390,7 +390,7 @@ impl RaymarchPass {
             .write_buffer(&self.constants_buffer, 0, bytemuck::bytes_of(&constants));
     }
 
-    fn write_cameras(&mut self, context: &GpuContext) {
+    pub(super) fn write_cameras(&mut self, context: &GpuContext) {
         let Some(current) = self.current_camera.as_mut() else {
             return;
         };
@@ -420,6 +420,40 @@ impl RaymarchPass {
             std::mem::offset_of!(shader::RenderParams, seed) as u64,
             bytemuck::bytes_of(&seed),
         );
+    }
+
+    /// Invalidates history; the next full-frame draw overwrites both packet buffers.
+    pub(super) fn reset_history(&mut self) {
+        self.previous_camera = None;
+    }
+
+    /// Encoded copies, unlike queue writes, preserve a distinct seed per draw.
+    pub(super) fn copy_seed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Buffer,
+        offset: u64,
+    ) {
+        encoder.copy_buffer_to_buffer(
+            source,
+            offset,
+            &self.constants_buffer,
+            std::mem::offset_of!(shader::RenderParams, seed) as u64,
+            std::mem::size_of::<u32>() as u64,
+        );
+    }
+
+    /// Copies the production temporal and final packets, in that order.
+    pub(super) fn copy_reservoirs(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        destination: &wgpu::Buffer,
+    ) {
+        let history = self.history.as_ref().expect("Cannot snapshot a zero-sized extent");
+        let bytes = history.buffers[0].size();
+        for (index, buffer) in history.buffers.iter().enumerate() {
+            encoder.copy_buffer_to_buffer(buffer, 0, destination, index as u64 * bytes, bytes);
+        }
     }
 
     pub fn record(

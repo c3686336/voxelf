@@ -60,12 +60,44 @@ impl Default for RenderSettings {
             renderer: RendererMode::Reference,
             material: Material::default(),
             samples_per_pixel: 16,
-            target_lod: 3.0,
+            target_lod: 1.5,
             target_environment: true,
             spatial_radius: 16.0,
             spatial_neighbors: 4,
-            temporal_reuse: false,
+            temporal_reuse: true,
             history_cap: 20,
         }
+    }
+}
+
+impl RenderSettings {
+    /// Builds the uniform packet shared by interactive rendering and GPU tools.
+    pub fn shader_params(
+        self,
+        depth: u32,
+        root: shader::SvoIndex,
+        encode_srgb: bool,
+        seed: u32,
+        linear_output: bool,
+    ) -> shader::RenderParams {
+        let mut params = shader::RenderParams::new(
+            depth,
+            root,
+            self.material.albedo,
+            self.material.metallic,
+            self.material.roughness,
+            encode_srgb,
+            self.renderer,
+            self.samples_per_pixel,
+            seed,
+            linear_output,
+        );
+        params.target_lod = self.target_lod;
+        params.target_environment = u32::from(self.target_environment);
+        params.spatial_radius = self.spatial_radius;
+        params.spatial_neighbors = self.spatial_neighbors;
+        params.temporal_reuse = u32::from(self.temporal_reuse);
+        params.history_cap = self.history_cap;
+        params
     }
 }

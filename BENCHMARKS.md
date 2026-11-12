@@ -1,195 +1,149 @@
-# ReSTIR parameter sweep — current renderer
+# ReSTIR sweep after the temporal-normal fix
 
 ## Verdict
 
-Balanced defaults now set in GUI, capture settings, and shader constructor: **16 initial candidates, 4 spatial neighbor attempts, radius 16 physical pixels, target environment enabled at LOD 3, temporal reuse off, history cap 20**.
+Balanced defaults are now **16 initial candidates, 4 spatial neighbor attempts, radius 16 pixels, target environment enabled at LOD 1.5, temporal reuse enabled, absolute history cap 20**. The measured preset is `temporal_c16_lod1_5_cap20`. Actual shading and sky remain at LOD 0; only the importance target is minified. The initial renderer mode remains Reference.
 
-Use **32 candidates** with the same settings as the quality preset: it had the best measured time×MSE efficiency. The 16-candidate default preserves the old preset’s quality with lower paired latency; the quality preset trades some latency for lower noise.
+For higher quality, use the same settings with **target LOD 0** (`temporal_c16_lod0_cap20`). It outperformed increasing to 32 candidates at LOD 3 in both quality metrics. Its normalized timing cost versus LOD 1.5 was about 9% wide / 2% close; hardware and scene coverage matter.
 
-Temporal is off provisionally because the existing `normal_dot > 0.9` rejection policy rejected aligned source surfaces. The policy itself was not changed. All sampled static-view diagnostics reported zero temporal acceptance. History caps 5/20/80 therefore produced identical quality; this sweep cannot identify an optimal cap for functioning temporal reuse or camera motion.
+Your corrected `normal_similarity <= 0.9` rejection is intact. History acceptance is now **100% of eligible static geometry pixels** in both views, rather than the previous sweep's 0%. No MIS or rejection algorithm was changed by the benchmark work.
 
-## Method
+### What changed in the findings
 
-- Intel Graphics (LNL), integrated GPU; Vulkan; Intel open-source Mesa 26.2.5-arch1.1.
-- Supplied depth-7 example scene and 2048×1024 HDR environment. Red dielectric material: linear albedo (1,0,0), metallic 0, roughness 0.5.
-- 640×480 for both timing and quality: spatial radii retain exactly the same physical-pixel meaning.
-- Wide camera origin (1.5,1.5,3.0); close origin (1.5,1.5,2.25), same forward/up/right bases.
-- 28 presets × 2 views. Each timing result uses 4 rounds × 32 measured frames, with 8 warmup frames before each case. Each variant was paired with the old parameter preset using alternating pair order and reversed sweep order.
-- One pipeline/buffer allocation per timing runner. Per-frame seed changes were GPU-buffer copies before the measured render passes. This session did not run a GUI renderer alongside the timed sweep; other desktop activity was not controlled.
-- GPU timings use BGRA8 sRGB, matching the interactive output policy. Total spans temporal-begin to spatial-end and includes the inter-pass gap; CPU, readback, GUI, presentation, and startup/mipmap generation are excluded.
-- All variants, including the old parameter preset, use the same new shader supporting up to 16 neighbor attempts. This is a parameter comparison, not a comparison against an older compiled renderer.
-- Quality uses linear RGBA32Float, 16 individual frames with common seeds across presets, and an independent Reference estimate of 8192 samples/pixel (64 short 128-spp renders). Geometry-hit pixels only; sky is excluded so it cannot hide surface noise.
-- Frame NRMSE is sqrt(mean of individual-frame squared RGB errors / squared Reference RGB signal), summed over geometry pixels. Mean16 NRMSE measures the averaged 16-frame image. Values above 100% are possible for this noisy HDR estimator.
-- Split-half Reference estimates quantify remaining Reference noise below. Small quality differences are not strong evidence; no confidence interval or unbiasedness proof is claimed.
-- GPU clocks/contention varied. Prefer the within-pair time ratio for comparisons; independently pooled raw medians can disagree slightly. Percentages below are measured ratios, not fabricated normalized milliseconds.
+- At matched C16/N4/R16/LOD3 settings, enabling temporal reuse reduced individual-frame NRMSE by **16.5% wide / 17.0% close**, with no clear timing penalty. Mean16 error changed by only +0.7% / −0.7%; a quieter frame is not evidence of independently accumulating samples.
+- Cap 80 reduced frame error further but was not a consistent improvement for the averaged image. At C8, close-view mean16 error rose from 55.82% with cap 20 to 79.57% with cap 80. At C16 it rose from 49.41% to 53.37%. Keep cap 20 provisionally; motion/disocclusion were not tested.
+- With C16/history20, **LOD 1.5 versus LOD 3** reduced frame error about 28% / 23% and mean16 error about **27% / 21%**, for approximately **3% / 1%** more paired-normalized GPU time. This is the new balanced setting.
+- The previous report's enormous LOD-0 slowdown **did not reproduce**. In the history-enabled matched checks, LOD 0 cost roughly 12% / 3% more normalized GPU time than LOD 3 and lowered mean16 error 32% / 24%. The old timing claim is superseded, not used to justify these defaults.
+- Target LODs 5/8 and skipping target environment evaluation still substantially increased error for this HDR map. Large spatial radii and 16 neighbor attempts were poor general tradeoffs in the original matched cases. Keep four attempts at radius 16; attempts are not guaranteed accepted neighbors.
+- Do not rank functioning temporal reuse using independent-frame time×MSE. The report measures the actual 16-frame average, including correlation. These measurements are not an unbiasedness proof.
 
-| View | Geometry coverage | Estimated Reference noise floor |
-|---|---:|---:|
-| wide | 3.41% | 7.80% |
-| close | 23.50% | 11.05% |
+## Repeat it
 
-## Representative tradeoffs
+```sh
+cargo run --bin benchmark
+cargo run --bin benchmark -- --quick
+cargo run --bin benchmark -- --list-presets
+cargo run --bin benchmark -- --preset temporal_c16_lod1_5_cap20 --preset temporal_c16_lod0_cap20
+```
 
-GPU time and frame error are relative to the old parameter preset in each view; 100% is baseline. Lower is better. W/C = wide/close. All rows use environment LOD 3 and temporal off unless their name says otherwise; old preset uses temporal on.
+No arguments runs all 35 presets in both views. Quick mode reduces timing, warmup, quality and Reference budgets; it is a smoke check, not a default-selection experiment. `--help` documents `--output DIR`, `--size WIDTHxHEIGHT`, `--environment PATH`, and repeatable `--preset NAME`. The old parameter preset is always included as the paired control.
 
-| Preset | Candidates / neighbors / radius | Target | Paired GPU time W/C | Frame error W/C |
-|---|---|---|---:|---:|
-| Old parameter preset | 16 / 5 / 30 | LOD 3 | 100.0% / 100.0% | 100.0% / 100.0% |
-| New balanced default | 16 / 4 / 16 | LOD 3 | 97.4% / 92.8% | 97.0% / 99.8% |
-| Quality preset | 32 / 4 / 16 | LOD 3 | 103.7% / 106.3% | 80.8% / 85.5% |
-| 8-candidate compromise | 8 / 4 / 16 | LOD 3 | 96.5% / 88.6% | 116.1% / 124.4% |
-| c8_n0 | 8 / 0 / 16 | LOD 3 | 83.2% / 70.0% | 157.3% / 174.8% |
-| n16_r30 | 8 / 16 / 30 | LOD 3 | 112.0% / 139.5% | 115.6% / 104.2% |
-| lod0 | 8 / 4 / 16 | LOD 0 | 151.7% / 521.8% | 103.4% / 114.0% |
-| lod5 | 8 / 4 / 16 | LOD 5 | 93.9% / 84.1% | 147.0% / 256.8% |
-| lod8 | 8 / 4 / 16 | LOD 8 | 95.0% / 88.4% | 761.9% / 654.3% |
-| no_target_environment | 8 / 4 / 16 | off | 97.2% / 94.0% | 409.4% / 426.6% |
+Each run creates a unique `target/benchmarks/run-*` directory with `report.md`, `results.csv`, and per-frame `timings.csv`. Explicit output files are never overwritten. CSVs are flushed during execution so completed measurements survive a later failure. The generated report includes full run options, GPU identity, stage median/P95 distributions, the parameter matrix, geometry coverage, Reference uncertainty, and history diagnostics.
 
-### Interpretation
+The sources are permanent: `host/src/bin/benchmark.rs` and `host/src/gpu/benchmark/`. They use production `RaymarchPass`, shared `RenderSettings::shader_params`, and typed `ReusePixel` readbacks—no copied renderer or private-source includes. Preset tuning fields are explicit, so changing application defaults cannot silently change a control. `balanced` is a historical C8/temporal-off case name, not the current application default.
 
-- Four attempts at radius 16 preserve baseline quality. Increasing attempts to 16 costs significantly more and was not the best tradeoff. These are attempts, not guaranteed accepted sources.
-- Radius 8 slightly improved the tested 8-candidate preset; radii 60/120 reduced useful accepted confidence and generally worsened error. The shipped 16-candidate/radius-16 combination was measured directly; no untested combination is presented as measured.
-- Reducing initial candidates to 8 saves some time but raises noise; reducing to 1/4 is unsuitable as the current general default.
-- LOD 0 improves the matched 8-candidate preset’s frame error only modestly, but was very expensive in the close view. LOD 5/8 discard too much lighting structure. LOD 3 is the useful current compromise.
-- Environment-free targets provided no reliable end-to-end win against the matched environment-enabled 8-candidate preset and raised frame error roughly 3.4–3.5×. Keep environment evaluation enabled for this HDR map.
-- Temporal/history-cap performance differences here are overhead/noise, not evidence of successful accumulation. Re-evaluate after changing the rejection policy and testing motion.
-- The 32-candidate/4-neighbor/radius-16 preset had relative time×MSE efficiency about 0.726 versus baseline 1.000, combining the two views geometrically. This assumes independent-frame convergence and is not a prediction for effective temporal reuse.
-- Recommendations are local to this hardware, scene, material and direct-lighting workload. Revisit them for other materials, camera motion, and GI.
+Retained checks:
+
+```sh
+cargo test -p voxelf --lib gpu::benchmark -- --include-ignored --test-threads=1
+cargo test -p voxelf --bin benchmark
+```
+
+The opt-in GPU checks cover aligned-normal history acceptance, confidence caps/reset/disabled paths, spatial-disable boundaries, padded readback, and singleton RIS versus Reference with target environment on/off and integer/fractional LODs. CPU checks cover quality accumulation/correlation, invalid/incomplete image data, CSV escaping, output protection, statistics, and CLI error/override handling. Ordinary tests skip GPU checks unless explicitly enabled.
+
+## Measurement method
+
+- Intel(R) Graphics (LNL), integrated GPU; Vulkan; Intel open-source Mesa 26.2.5-arch1.1.
+- Supplied depth-7 example scene, 2048×1024 HDR map, red linear-albedo (1,0,0) dielectric, metallic 0, roughness 0.5.
+- 640×480 for timings and quality. Wide origin (1.5,1.5,3); close (1.5,1.5,2.25). Both use forward (0,0,−1), up (0,1,0), right (1,0,0).
+- Original 28 cases plus four matched history cases in the main sweep; three matched target/candidate cases in a full-budget follow-up. All 35 unique cases appear below. The follow-up has its own paired old-preset control.
+- Four timing rounds × 32 measured frames per preset/view. Each case resets history, primes one frame, then warms eight frames. Warmup respects each preset's reuse flags; history is active when configured on. Pair order alternates and sweep order reverses between rounds.
+- Timings use BGRA8 sRGB. Total spans temporal-begin to spatial-end, including the inter-pass gap. CPU, readback, GUI, presentation, scene upload and mip generation are excluded. A shared runner reuses pipelines/buffers; seed-only copies occur before measured passes. No GUI renderer ran alongside the sweep.
+- All cases use the same compiled shader. This compares parameter choices, not old versus new renderer binaries.
+- Quality uses linear RGBA32Float, one priming frame plus 32 warmup frames with the configured reuse flags, then 16 consecutive measured frames with common seeds. Reference is independent: 64 short draws × 128 spp = 8192 spp per view.
+- Geometry-hit pixels only; sky is excluded. Frame NRMSE is the root of mean individual-frame squared RGB error divided by Reference signal energy. Mean16 NRMSE uses the actual average image, not frame error divided by sqrt(16). Error may exceed 100% for this HDR estimator.
+- Reference split-half noise estimates are 7.80% wide / 11.05% close; geometry coverage is 3.41% / 23.50%. Small quality differences are not decisive.
+- Temporal acceptance is the fraction of eligible pixels with temporal M greater than initial M. Confidence expansion is mean(final M / temporal M − 1), **not** a neighbor acceptance rate when M varies.
+- GPU clocks/contention were not controlled. Prefer paired-normalized times. Medians average the middle pair; P95 uses nearest rank. No confidence intervals, motion study, other-material study or GI forecast is claimed.
 
 ## Complete parameter matrix
 
-| Preset | Initial candidates | Neighbor attempts | Radius px | Target | Temporal | History cap |
-|---|---:|---:|---:|---|---|---:|
-| previous_defaults | 16 | 5 | 30 | LOD 3 | true | 20 |
-| balanced | 8 | 4 | 16 | LOD 3 | false | 20 |
-| c1_n0 | 1 | 0 | 16 | LOD 3 | false | 20 |
-| c4_n0 | 4 | 0 | 16 | LOD 3 | false | 20 |
-| c8_n0 | 8 | 0 | 16 | LOD 3 | false | 20 |
-| c16_n0 | 16 | 0 | 16 | LOD 3 | false | 20 |
-| c32_n0 | 32 | 0 | 16 | LOD 3 | false | 20 |
-| n1_r30 | 8 | 1 | 30 | LOD 3 | false | 20 |
-| n2_r30 | 8 | 2 | 30 | LOD 3 | false | 20 |
-| n4_r30 | 8 | 4 | 30 | LOD 3 | false | 20 |
-| n5_r30 | 8 | 5 | 30 | LOD 3 | false | 20 |
-| n8_r30 | 8 | 8 | 30 | LOD 3 | false | 20 |
-| n16_r30 | 8 | 16 | 30 | LOD 3 | false | 20 |
-| r8 | 8 | 4 | 8 | LOD 3 | false | 20 |
-| r60 | 8 | 4 | 60 | LOD 3 | false | 20 |
-| r120 | 8 | 4 | 120 | LOD 3 | false | 20 |
-| c1_n4 | 1 | 4 | 16 | LOD 3 | false | 20 |
-| c4_n4 | 4 | 4 | 16 | LOD 3 | false | 20 |
-| c16_n4 | 16 | 4 | 16 | LOD 3 | false | 20 |
-| c32_n4 | 32 | 4 | 16 | LOD 3 | false | 20 |
-| lod0 | 8 | 4 | 16 | LOD 0 | false | 20 |
-| lod1_5 | 8 | 4 | 16 | LOD 1.5 | false | 20 |
-| lod5 | 8 | 4 | 16 | LOD 5 | false | 20 |
-| lod8 | 8 | 4 | 16 | LOD 8 | false | 20 |
-| no_target_environment | 8 | 4 | 16 | off | false | 20 |
-| temporal_cap5 | 8 | 4 | 16 | LOD 3 | true | 5 |
-| temporal_cap20 | 8 | 4 | 16 | LOD 3 | true | 20 |
-| temporal_cap80 | 8 | 4 | 16 | LOD 3 | true | 80 |
+| Preset | Initial candidates | Neighbor attempts | Radius px | Target LOD | Target environment | Temporal | History cap |
+|---|---:|---:|---:|---:|---|---|---:|
+| previous_defaults | 16 | 5 | 30 | 3 | true | true | 20 |
+| balanced | 8 | 4 | 16 | 3 | true | false | 20 |
+| c1_n0 | 1 | 0 | 16 | 3 | true | false | 20 |
+| c4_n0 | 4 | 0 | 16 | 3 | true | false | 20 |
+| c8_n0 | 8 | 0 | 16 | 3 | true | false | 20 |
+| c16_n0 | 16 | 0 | 16 | 3 | true | false | 20 |
+| c32_n0 | 32 | 0 | 16 | 3 | true | false | 20 |
+| n1_r30 | 8 | 1 | 30 | 3 | true | false | 20 |
+| n2_r30 | 8 | 2 | 30 | 3 | true | false | 20 |
+| n4_r30 | 8 | 4 | 30 | 3 | true | false | 20 |
+| n5_r30 | 8 | 5 | 30 | 3 | true | false | 20 |
+| n8_r30 | 8 | 8 | 30 | 3 | true | false | 20 |
+| n16_r30 | 8 | 16 | 30 | 3 | true | false | 20 |
+| r8 | 8 | 4 | 8 | 3 | true | false | 20 |
+| r60 | 8 | 4 | 60 | 3 | true | false | 20 |
+| r120 | 8 | 4 | 120 | 3 | true | false | 20 |
+| c1_n4 | 1 | 4 | 16 | 3 | true | false | 20 |
+| c4_n4 | 4 | 4 | 16 | 3 | true | false | 20 |
+| c16_n4 | 16 | 4 | 16 | 3 | true | false | 20 |
+| c32_n4 | 32 | 4 | 16 | 3 | true | false | 20 |
+| lod0 | 8 | 4 | 16 | 0 | true | false | 20 |
+| lod1_5 | 8 | 4 | 16 | 1.5 | true | false | 20 |
+| lod5 | 8 | 4 | 16 | 5 | true | false | 20 |
+| lod8 | 8 | 4 | 16 | 8 | true | false | 20 |
+| no_target_environment | 8 | 4 | 16 | 3 | false | false | 20 |
+| temporal_cap5 | 8 | 4 | 16 | 3 | true | true | 5 |
+| temporal_cap20 | 8 | 4 | 16 | 3 | true | true | 20 |
+| temporal_cap80 | 8 | 4 | 16 | 3 | true | true | 80 |
+| temporal_c16_cap5 | 16 | 4 | 16 | 3 | true | true | 5 |
+| temporal_c16_cap20 | 16 | 4 | 16 | 3 | true | true | 20 |
+| temporal_c16_cap80 | 16 | 4 | 16 | 3 | true | true | 80 |
+| temporal_only_cap20 | 8 | 0 | 16 | 3 | true | true | 20 |
+| temporal_c16_lod0_cap20 | 16 | 4 | 16 | 0 | true | true | 20 |
+| temporal_c16_lod1_5_cap20 | 16 | 4 | 16 | 1.5 | true | true | 20 |
+| temporal_c32_cap20 | 32 | 4 | 16 | 3 | true | true | 20 |
 
-## Wide GPU timings
+## Complete measured tradeoffs
 
-Raw durations in milliseconds. Paired time is variant/baseline, expressed as a percentage.
+Times are pooled GPU medians in milliseconds. Errors are geometry-only NRMSE percentages; lower is better. Paired time is preset/control, with that run's old-preset control = 100%. W/C means wide/close.
 
-| Preset | Initial/temporal median | Spatial/final median | Total median | Total P95 | Paired time |
-|---|---:|---:|---:|---:|---:|
-| previous_defaults | 0.3252 | 0.4936 | 0.8378 | 1.2521 | 100.0% |
-| balanced | 0.2906 | 0.4916 | 0.8020 | 1.4618 | 96.5% |
-| c1_n0 | 0.2636 | 0.4137 | 0.6936 | 1.1841 | 83.6% |
-| c4_n0 | 0.2779 | 0.4160 | 0.7119 | 1.1525 | 84.8% |
-| c8_n0 | 0.2981 | 0.4176 | 0.7356 | 1.1682 | 83.2% |
-| c16_n0 | 0.3445 | 0.4242 | 0.7885 | 1.1724 | 94.0% |
-| c32_n0 | 0.4038 | 0.4144 | 0.8370 | 1.2289 | 96.6% |
-| n1_r30 | 0.3073 | 0.4606 | 0.7842 | 1.1971 | 93.1% |
-| n2_r30 | 0.3190 | 0.4991 | 0.8336 | 1.2285 | 93.9% |
-| n4_r30 | 0.3366 | 0.5483 | 0.9033 | 1.2571 | 98.9% |
-| n5_r30 | 0.3371 | 0.5546 | 0.9144 | 1.2555 | 104.2% |
-| n8_r30 | 0.3212 | 0.5460 | 0.8902 | 1.2779 | 100.8% |
-| n16_r30 | 0.3272 | 0.6291 | 0.9773 | 1.4324 | 112.0% |
-| r8 | 0.3178 | 0.5043 | 0.8403 | 1.2417 | 95.6% |
-| r60 | 0.3097 | 0.5265 | 0.8485 | 1.2589 | 97.2% |
-| r120 | 0.3138 | 0.5454 | 0.8768 | 1.2998 | 98.5% |
-| c1_n4 | 0.2964 | 0.5410 | 0.8512 | 1.2812 | 93.6% |
-| c4_n4 | 0.3142 | 0.5410 | 0.8797 | 1.2338 | 94.6% |
-| c16_n4 | 0.3490 | 0.5066 | 0.8867 | 1.2418 | 97.4% |
-| c32_n4 | 0.4141 | 0.5016 | 0.9405 | 1.3554 | 103.7% |
-| lod0 | 0.6746 | 0.6369 | 1.3305 | 2.0165 | 151.7% |
-| lod1_5 | 0.3483 | 0.5732 | 0.9463 | 1.4016 | 105.9% |
-| lod5 | 0.3039 | 0.4940 | 0.8178 | 1.2122 | 93.9% |
-| lod8 | 0.3068 | 0.5136 | 0.8441 | 1.3281 | 95.0% |
-| no_target_environment | 0.3145 | 0.5285 | 0.8609 | 1.2571 | 97.2% |
-| temporal_cap5 | 0.3234 | 0.5120 | 0.8522 | 1.4308 | 96.9% |
-| temporal_cap20 | 0.3171 | 0.5143 | 0.8489 | 1.2323 | 95.7% |
-| temporal_cap80 | 0.3367 | 0.5354 | 0.8954 | 1.4437 | 97.2% |
+The final three presets were measured in the follow-up: its raw control medians were 0.8826 / 1.8515 ms, versus 0.8066 / 1.8483 ms in the main sweep. **Do not compare raw wide medians across runs as if GPU clocks were fixed.** Cross-run timing comparisons above use their common paired-control normalization.
 
-## Close GPU timings
+| Preset | GPU ms wide | GPU ms close | Paired time W/C | Frame error wide | Frame error close | Mean16 error wide | Mean16 error close |
+|---|---:|---:|---|---:|---:|---:|---:|
+| previous_defaults | 0.8066 | 1.8483 | 100.0% / 100.0% | 138.79% | 160.00% | 42.18% | 48.59% |
+| balanced | 0.7733 | 1.6693 | 95.3% / 90.4% | 191.03% | 242.25% | 47.67% | 61.41% |
+| c1_n0 | 0.6961 | 1.2661 | 85.3% / 69.0% | 655.16% | 1004.09% | 164.45% | 251.49% |
+| c4_n0 | 0.6955 | 1.3407 | 85.4% / 72.7% | 341.86% | 459.13% | 85.08% | 114.93% |
+| c8_n0 | 0.7076 | 1.4322 | 87.4% / 77.7% | 258.85% | 340.33% | 64.49% | 85.35% |
+| c16_n0 | 0.7391 | 1.5746 | 91.3% / 85.6% | 198.21% | 263.90% | 50.12% | 66.91% |
+| c32_n0 | 0.7882 | 1.9022 | 97.6% / 103.9% | 158.86% | 213.16% | 39.93% | 54.26% |
+| n1_r30 | 0.7446 | 1.5389 | 91.9% / 84.0% | 239.69% | 310.20% | 59.70% | 77.89% |
+| n2_r30 | 0.7616 | 1.5803 | 94.4% / 86.1% | 226.34% | 286.04% | 56.50% | 72.07% |
+| n4_r30 | 0.7678 | 1.6717 | 95.2% / 91.3% | 206.09% | 262.18% | 51.49% | 66.31% |
+| n5_r30 | 0.7707 | 1.7260 | 95.8% / 94.3% | 201.01% | 252.36% | 50.20% | 63.87% |
+| n8_r30 | 0.7828 | 1.9149 | 97.4% / 104.5% | 218.23% | 233.70% | 54.68% | 59.28% |
+| n16_r30 | 0.8623 | 2.5915 | 107.1% / 142.1% | 190.28% | 202.92% | 48.27% | 51.63% |
+| r8 | 0.7589 | 1.6573 | 94.5% / 90.1% | 184.90% | 234.23% | 46.82% | 59.31% |
+| r60 | 0.7790 | 1.6867 | 96.7% / 91.8% | 213.87% | 373.82% | 53.27% | 93.68% |
+| r120 | 0.7916 | 1.7417 | 96.3% / 94.6% | 232.91% | 296.18% | 58.02% | 75.07% |
+| c1_n4 | 0.7398 | 1.5627 | 90.3% / 84.9% | 450.25% | 712.51% | 112.54% | 178.14% |
+| c4_n4 | 0.7571 | 1.6106 | 94.4% / 87.6% | 249.51% | 329.04% | 62.16% | 82.99% |
+| c16_n4 | 0.7943 | 1.7972 | 98.1% / 97.4% | 159.71% | 194.37% | 40.44% | 49.76% |
+| c32_n4 | 0.8523 | 2.1080 | 105.4% / 114.7% | 133.06% | 166.51% | 34.08% | 42.97% |
+| lod0 | 0.8295 | 1.7258 | 103.3% / 93.7% | 170.12% | 221.96% | 42.36% | 56.30% |
+| lod1_5 | 0.7899 | 1.6885 | 98.2% / 92.0% | 174.55% | 225.53% | 43.63% | 57.22% |
+| lod5 | 0.7581 | 1.6476 | 94.2% / 89.4% | 241.88% | 500.06% | 60.07% | 125.19% |
+| lod8 | 0.7654 | 1.7224 | 95.3% / 93.7% | 1254.11% | 1273.99% | 314.08% | 318.17% |
+| no_target_environment | 0.7494 | 1.6486 | 92.2% / 89.7% | 673.88% | 830.59% | 170.34% | 207.35% |
+| temporal_cap5 | 0.7778 | 1.6480 | 95.4% / 89.2% | 170.60% | 215.48% | 46.41% | 59.67% |
+| temporal_cap20 | 0.7635 | 1.6041 | 95.2% / 86.8% | 126.88% | 161.84% | 42.51% | 55.82% |
+| temporal_cap80 | 0.7624 | 1.6002 | 94.7% / 87.0% | 107.28% | 145.61% | 45.46% | 79.57% |
+| temporal_c16_cap5 | 0.8035 | 1.8092 | 100.2% / 98.3% | 157.15% | 190.25% | 41.31% | 50.22% |
+| temporal_c16_cap20 | 0.7911 | 1.7768 | 98.3% / 96.3% | 133.29% | 161.32% | 40.72% | 49.41% |
+| temporal_c16_cap80 | 0.7902 | 1.7816 | 98.4% / 96.7% | 103.99% | 131.53% | 39.04% | 53.37% |
+| temporal_only_cap20 | 0.6999 | 1.3918 | 87.2% / 75.7% | 166.45% | 213.28% | 68.33% | 89.73% |
+| temporal_c16_lod0_cap20 | 0.9553 | 1.8372 | 109.6% / 99.2% | 88.78% | 118.19% | 27.68% | 37.55% |
+| temporal_c16_lod1_5_cap20 | 0.8665 | 1.7893 | 100.9% / 97.0% | 95.74% | 124.33% | 29.67% | 39.14% |
+| temporal_c32_cap20 | 0.9100 | 2.1571 | 104.2% / 116.3% | 125.85% | 157.14% | 35.51% | 43.87% |
 
-Raw durations in milliseconds. Paired time is variant/baseline, expressed as a percentage.
+## Saved runs
 
-| Preset | Initial/temporal median | Spatial/final median | Total median | Total P95 | Paired time |
-|---|---:|---:|---:|---:|---:|
-| previous_defaults | 0.7937 | 1.3587 | 2.1690 | 2.6507 | 100.0% |
-| balanced | 0.6013 | 1.2794 | 1.9033 | 2.4224 | 88.6% |
-| c1_n0 | 0.4519 | 0.8969 | 1.3690 | 1.9879 | 63.5% |
-| c4_n0 | 0.5107 | 0.8867 | 1.4141 | 1.9857 | 66.1% |
-| c8_n0 | 0.6016 | 0.8777 | 1.4966 | 2.0082 | 70.0% |
-| c16_n0 | 0.7835 | 0.8644 | 1.6735 | 2.1072 | 77.8% |
-| c32_n0 | 1.1402 | 0.8127 | 1.9786 | 2.4485 | 91.7% |
-| n1_r30 | 0.6257 | 1.1288 | 1.7707 | 2.5863 | 80.7% |
-| n2_r30 | 0.6257 | 1.2068 | 1.8489 | 2.5952 | 84.9% |
-| n4_r30 | 0.6415 | 1.4006 | 2.0646 | 3.6305 | 92.6% |
-| n5_r30 | 0.6599 | 1.6425 | 2.3287 | 3.6821 | 103.3% |
-| n8_r30 | 0.6618 | 1.8915 | 2.5931 | 3.9007 | 116.6% |
-| n16_r30 | 0.6612 | 2.5779 | 3.2860 | 3.9158 | 139.5% |
-| r8 | 0.6266 | 1.2108 | 1.8656 | 2.5159 | 84.2% |
-| r60 | 0.6258 | 1.4526 | 2.0943 | 2.7542 | 95.1% |
-| r120 | 0.6263 | 1.4980 | 2.1484 | 2.7307 | 98.3% |
-| c1_n4 | 0.4666 | 1.4930 | 1.9959 | 2.7743 | 90.5% |
-| c4_n4 | 0.5342 | 1.3849 | 1.9405 | 2.5820 | 88.0% |
-| c16_n4 | 0.8167 | 1.2095 | 2.0477 | 2.4422 | 92.8% |
-| c32_n4 | 1.2053 | 1.1156 | 2.3446 | 3.6129 | 106.3% |
-| lod0 | 4.8035 | 5.6815 | 10.6448 | 11.6676 | 521.8% |
-| lod1_5 | 0.5931 | 2.3803 | 2.9809 | 3.2920 | 141.3% |
-| lod5 | 0.5972 | 1.1817 | 1.7950 | 2.2952 | 84.1% |
-| lod8 | 0.5926 | 1.2689 | 1.8807 | 2.4535 | 88.4% |
-| no_target_environment | 0.5709 | 1.3912 | 1.9808 | 2.8943 | 94.0% |
-| temporal_cap5 | 0.5900 | 1.2709 | 1.8805 | 2.3447 | 89.1% |
-| temporal_cap20 | 0.5892 | 1.2735 | 1.8827 | 2.3423 | 88.3% |
-| temporal_cap80 | 0.5946 | 1.2774 | 1.8930 | 2.3607 | 89.1% |
+- Main corrected sweep: `target/benchmarks/corrected-normal-full/` (32 presets × two views).
+- Matched target/candidate check: `target/benchmarks/corrected-normal-target-check/` (three additional presets plus the control, two views).
+- CLI smoke run: `target/benchmarks/corrected-normal-quick/` (reduced budgets; excluded from recommendations).
 
-## Complete quality results
-
-NRMSE expressed as a percentage of the geometry-only Reference signal. Neighbor figures are confidence-equivalent accepted neighbors on the final diagnostic frame; here temporal acceptance was zero, so temporal counts equal the initial candidate count.
-
-| Preset | Wide frame error | Close frame error | Wide mean16 error | Close mean16 error | Accepted neighbors W/C | Temporal acceptance W/C |
-|---|---:|---:|---:|---:|---:|---:|
-| previous_defaults | 164.59% | 194.70% | 41.90% | 49.82% | 2.69 / 3.53 | 0.0% / 0.0% |
-| balanced | 191.03% | 242.25% | 47.67% | 61.41% | 2.66 / 3.17 | 0.0% / 0.0% |
-| c1_n0 | 655.16% | 1004.09% | 164.45% | 251.49% | 0.00 / 0.00 | 0.0% / 0.0% |
-| c4_n0 | 341.86% | 459.13% | 85.08% | 114.93% | 0.00 / 0.00 | 0.0% / 0.0% |
-| c8_n0 | 258.85% | 340.33% | 64.49% | 85.35% | 0.00 / 0.00 | 0.0% / 0.0% |
-| c16_n0 | 198.21% | 263.90% | 50.12% | 66.91% | 0.00 / 0.00 | 0.0% / 0.0% |
-| c32_n0 | 158.86% | 213.16% | 39.93% | 54.26% | 0.00 / 0.00 | 0.0% / 0.0% |
-| n1_r30 | 239.69% | 310.20% | 59.70% | 77.89% | 0.53 / 0.71 | 0.0% / 0.0% |
-| n2_r30 | 226.34% | 286.04% | 56.50% | 72.07% | 1.08 / 1.42 | 0.0% / 0.0% |
-| n4_r30 | 206.09% | 262.18% | 51.49% | 66.31% | 2.16 / 2.83 | 0.0% / 0.0% |
-| n5_r30 | 201.01% | 252.36% | 50.20% | 63.87% | 2.69 / 3.53 | 0.0% / 0.0% |
-| n8_r30 | 218.23% | 233.70% | 54.68% | 59.28% | 4.31 / 5.65 | 0.0% / 0.0% |
-| n16_r30 | 190.28% | 202.92% | 48.27% | 51.63% | 8.62 / 11.30 | 0.0% / 0.0% |
-| r8 | 184.90% | 234.23% | 46.82% | 59.31% | 3.10 / 3.45 | 0.0% / 0.0% |
-| r60 | 213.87% | 373.82% | 53.27% | 93.68% | 1.64 / 2.39 | 0.0% / 0.0% |
-| r120 | 232.91% | 296.18% | 58.02% | 75.07% | 0.88 / 1.88 | 0.0% / 0.0% |
-| c1_n4 | 450.25% | 712.51% | 112.54% | 178.14% | 2.66 / 3.17 | 0.0% / 0.0% |
-| c4_n4 | 249.51% | 329.04% | 62.16% | 82.99% | 2.66 / 3.17 | 0.0% / 0.0% |
-| c16_n4 | 159.71% | 194.37% | 40.44% | 49.76% | 2.66 / 3.17 | 0.0% / 0.0% |
-| c32_n4 | 133.06% | 166.51% | 34.08% | 42.97% | 2.66 / 3.17 | 0.0% / 0.0% |
-| lod0 | 170.12% | 221.96% | 42.36% | 56.30% | 2.66 / 3.17 | 0.0% / 0.0% |
-| lod1_5 | 174.55% | 225.53% | 43.63% | 57.22% | 2.66 / 3.17 | 0.0% / 0.0% |
-| lod5 | 241.88% | 500.06% | 60.07% | 125.19% | 2.66 / 3.17 | 0.0% / 0.0% |
-| lod8 | 1254.11% | 1273.99% | 314.08% | 318.17% | 2.66 / 3.17 | 0.0% / 0.0% |
-| no_target_environment | 673.88% | 830.59% | 170.34% | 207.35% | 2.66 / 3.17 | 0.0% / 0.0% |
-| temporal_cap5 | 191.03% | 242.25% | 47.67% | 61.41% | 2.66 / 3.17 | 0.0% / 0.0% |
-| temporal_cap20 | 191.03% | 242.25% | 47.67% | 61.41% | 2.66 / 3.17 | 0.0% / 0.0% |
-| temporal_cap80 | 191.03% | 242.25% | 47.67% | 61.41% | 2.66 / 3.17 | 0.0% / 0.0% |
+Each directory contains the generated detailed Markdown and raw CSV evidence. Keep a separate `--output` directory when results must survive `cargo clean`.

@@ -1,3 +1,4 @@
+pub mod benchmark;
 mod capture;
 mod context;
 mod pass;
