@@ -43,8 +43,8 @@ pub fn temporal(
         return canonical;
     }
     let source = &previous_pixels[index];
-    let normal_diff = Vec3::from_array(source.surface.normal).dot(Vec3::from_array(surface.normal));
-    if normal_diff > 0.9 || !source.surface.is_reusable() || source.reservoir.m == 0 {
+    let normal_similarity = Vec3::from_array(source.surface.normal).dot(Vec3::from_array(surface.normal));
+    if normal_similarity <= 0.9 || !source.surface.is_reusable() || source.reservoir.m == 0 {
         return canonical;
     }
 
