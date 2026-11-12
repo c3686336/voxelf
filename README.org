@@ -18,7 +18,11 @@ Host settings and shader uniforms share the same =RendererMode= enum.
 =#[repr(u32)]= fixes its representation; =NoUninit= permits uploads without
 requiring every bit pattern to be a valid enum variant.
 
-The GUI reports GPU draw timing when the adapter supports timestamp queries.
+The GUI reports GPU timing when the adapter supports timestamp queries. ReSTIR
+shows temporal and spatial pass durations separately, plus their total span
+(including inter-pass synchronization). Reference and Albedo show one draw
+duration. Latest values and rolling statistics cover up to 240 samples and reset
+when the renderer mode changes.
 Set =WGPU_BACKEND=vulkan= or =WGPU_BACKEND=gl= to select a native backend
 explicitly when diagnosing adapter or presentation support.
 
@@ -87,9 +91,11 @@ stores the unoccluded solid-angle RGB contribution
 =p_hat= as the sum of its RGB channels (=contribution.element_sum()=), without
 shadow visibility. =TargetEvaluation::candidate_weight(q)= returns =p_hat / q=
 (or =0.0= when =q <= 0.0= or =p_hat <= 0.0=), and zero-weight candidates still
-count toward the proposal count =m=. Callers evaluate the selected sample before
-=ReservoirBuilder::finalize(selected_target)=, which returns a =Reservoir= with
-=w = w_total / (m as f32 * selected_target.p_hat())=. The selected density is cached
+count toward the proposal count =m=. =ReservoirBuilder::update= and =merge= return
+whether the incoming candidate was selected. Each caller keeps that candidate's
+=TargetEvaluation= locally, avoiding a redundant environment lookup and BRDF
+evaluation after selection. =finalize(selected_target)= returns a =Reservoir= with
+=w = w_total / (m as f32 * selected_target.p_hat())= and caches the selected density
 in =Reservoir::p_hat=. For already MIS-weighted mass, =finalize_mis(selected_target)=
 instead uses =w = w_total / selected_target.p_hat()= without dividing by =m= again.
 Because candidate generation and final shading run in separate
@@ -152,27 +158,37 @@ so neighbor reads in =spatial= are never in-place.
 4. Evaluate the two cross-targets using the current surface and historical
    surface, including the historical view and material. Do not overwrite the
    previous reservoir's source-local =p_hat=.
-5. Stream the history term, merge canonical once, and call =finalize_mis= at the
-   selected direction. Store the current surface snapshot with the result.
+5. Stream the history term, merge canonical once, and call =finalize_mis= with the
+   retained selected target. Store the current surface snapshot and primary-ray
+   distance with the result.
+
+The existing temporal rejection policy is unchanged: it rejects a historical
+surface when its normal dot product with the current normal is greater than
+=0.9=. This rejects aligned normals, rather than rejecting dissimilar normals.
 
 The shared streaming pattern is:
 
 #+begin_src rust
 let mut builder = ReservoirBuilder::new();
+let mut selected_target = TargetEvaluation::ZERO;
 let mut correction_sum = 0.0;
 for neighbor in neighbors {
     let (candidate, correction) = pairwise_neighbor(
         neighbor.reservoir, canonical,
-        canonical_target_at_neighbor, neighbor_target_at_canonical,
+        neighbor_target_at_current.p_hat(), neighbor_target_at_canonical,
         total_neighbor_m,
     );
-    builder.merge(candidate, neighbor_coin);
+    if builder.merge(candidate, neighbor_coin) {
+        selected_target = neighbor_target_at_current;
+    }
     correction_sum += correction;
 }
-builder.merge(
+if builder.merge(
     pairwise_canonical(canonical, total_neighbor_m, correction_sum),
     canonical_coin,
-);
+) {
+    selected_target = current.evaluate(canonical.sample(), canonical_incoming);
+}
 let result = builder.finalize_mis(selected_target);
 #+end_src
 
@@ -196,8 +212,8 @@ The disk density is =1 / (pi * radius^2)= in inverse pixel area. It selects pixe
 it is not the density used by resampling MIS and introduces no inverse-area
 factor into the lighting estimate. Cross-targets add BRDF evaluations, not
 shadow rays. The final selected direction gets one current-surface shadow ray.
-No extra depth, normal-threshold or geometry-ID rejection heuristic is applied;
-the stored surface-valid flag rejects missing or back-facing source surfaces.
+Spatial reuse applies no extra depth, normal-threshold or geometry-ID rejection
+heuristic; stored reusability flags reject missing or back-facing sources.
 
 ** Camera history and GPU buffers
 
@@ -228,11 +244,14 @@ if let Some(previous_pixel) = motion.previous_pixel(pixel, extent) {
 
 =RaymarchPass= maintains two window-sized storage buffers of =ReusePixel= records
 with fixed roles rather than per-frame ping-pong state. Each 80-byte record
-contains a 32-byte =Reservoir= and 48-byte =SurfaceData= snapshot. The reservoir
-stores =direction: [f32; 3]=, =w: f32=, =m: u32=, =sample_kind: u32=, padding and
-source-local =p_hat: f32=. =SurfaceData= preserves normal, view, albedo, metallic,
-roughness and source validity, including material changes between frames.
-Neither texture nor sampler handles enter these records.
+contains a 28-byte =Reservoir=, a 4-byte primary-ray distance, and a 48-byte
+=SurfaceData= snapshot. The reservoir stores =direction: [f32; 3]=, =w: f32=,
+=m: u32=, =sample_kind: u32= and source-local =p_hat: f32=, with no padding.
+=SurfaceData= preserves normal, view, albedo, metallic and roughness, including
+material changes between frames. Packed flags distinguish a primary hit from a
+reusable front-facing source, so backfaces cannot turn into sky. The distance
+reclaims the former padding, keeping surface rows 16-byte aligned and the buffer
+stride unchanged. Neither texture nor sampler handles enter these records.
 
 The buffer pair costs 160 bytes/pixel (=2 * width * height * 80= bytes total).
 Device storage-binding and buffer-size limits are validated using this larger
@@ -240,16 +259,22 @@ stride, so the maximum supported extent may be lower than for reservoir-only
 storage. Bindings and pass count are unchanged. In =ReSTIR DI= mode, one encoder
 and submission record:
 
-1. =main_fs_temporal= reads the previous frame's final packets from buffer 1
-   (binding 2) and writes current temporal packets to buffer 0 (binding 3).
-2. Ending that pass synchronizes storage writes before =main_fs= reads buffer 0,
-   performs spatial MIS and final visibility, stores color, and writes final
-   packets with the current surface snapshot to buffer 1 for the next frame.
+1. =main_fs_temporal= traces the primary ray, reads the previous frame's final
+   packets from buffer 1 (binding 2), and writes current temporal packets with
+   primary-hit data to buffer 0 (binding 3).
+2. Ending that pass synchronizes storage writes before =main_fs= reads buffer 0.
+   It reconstructs the hit position from the current camera origin, cached view
+   and ray distance instead of traversing the scene again, performs spatial MIS
+   and final visibility, stores color, and writes final packets with the current
+   surface snapshot to buffer 1 for the next frame. Sky pixels regenerate their
+   ray direction without a second scene traversal. A root-bounds check rejects
+   obvious sky before loading a strided temporal packet.
 
-=Reference= and =Albedo= modes skip the temporal pass and run only =main_fs=.
-Sky misses and non-ReSTIR modes write =ReusePixel::EMPTY=, clearing both reservoir
-and source-surface validity. GPU timestamps span both ReSTIR passes (or the
-single pass in other modes). Changing to a
+=Reference= and =Albedo= modes skip the temporal pass and trace their primary ray
+once in =main_fs=. Sky misses and non-ReSTIR modes write =ReusePixel::EMPTY=,
+clearing both reservoir and source-surface validity. ReSTIR uses four timestamps
+for temporal begin/end and spatial begin/end; its total spans the first and last
+timestamps. Single-pass modes resolve only their own begin/end pair. Changing to a
 new nonzero physical extent validates device texture, storage-binding,
 buffer-size, and =1 << 24= viewport / =u32::MAX= pixel-index limits, reallocates
 both buffers, clears reservoir history via zero initialization, and invalidates

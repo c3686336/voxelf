@@ -154,7 +154,6 @@ impl WgpuRenderer {
         };
         state.needs_configure |= frame.suboptimal;
         let target = frame.texture.create_view(&Default::default());
-        let gpu_timing = state.timing.as_ref().and_then(GpuTiming::summary);
         let raw_input = state.egui_state.take_egui_input(&state.window);
         let output = state.egui_context.run(raw_input, |ctx| {
             egui::Window::new("Voxelf")
@@ -171,18 +170,6 @@ impl WgpuRenderer {
                     let extent = state.scene.environment.extent;
                     ui.label(format!("Environment size: {}x{}", extent[0], extent[1]));
                     ui.label(format!("FPS: {:.0}", fps));
-                    if let Some(timing) = &gpu_timing {
-                        ui.label(format!("GPU draw: {:.2} ms", timing.latest_ms));
-                        ui.label(format!(
-                            "Mean/P50/P95/Max: {:.2}/{:.2}/{:.2}/{:.2} ms",
-                            timing.mean_ms, timing.p50_ms, timing.p95_ms, timing.max_ms
-                        ));
-                        ui.label(format!("GPU-only capacity: {:.0} FPS", 1000.0 / timing.mean_ms));
-                    } else if state.timing.is_some() {
-                        ui.label("GPU draw: waiting for first sample");
-                    } else {
-                        ui.label("GPU draw: unavailable (timestamp queries unsupported)");
-                    }
                     ui.separator();
                     ui.heading("Renderer");
                     ui.radio_value(
@@ -192,6 +179,42 @@ impl WgpuRenderer {
                     );
                     ui.radio_value(&mut self.renderer, RendererMode::RestirDI, "ReSTIR DI");
                     ui.radio_value(&mut self.renderer, RendererMode::Albedo, "Albedo debug");
+                    if let Some(timing) = &mut state.timing {
+                        timing.history.set_renderer(self.renderer);
+                        if let Some(summary) = timing.history.summary() {
+                            if let Some(temporal) = summary.temporal {
+                                ui.label(format!(
+                                    "GPU Temporal: {:.2} ms (mean {:.2} ms)",
+                                    temporal.latest_ms, temporal.mean_ms
+                                ));
+                            }
+                            let draw_label = match self.renderer {
+                                RendererMode::RestirDI => "Spatial",
+                                RendererMode::Reference => "Reference draw",
+                                RendererMode::Albedo => "Albedo draw",
+                            };
+                            ui.label(format!(
+                                "GPU {}: {:.2} ms (mean {:.2} ms)",
+                                draw_label, summary.draw.latest_ms, summary.draw.mean_ms
+                            ));
+                            ui.label(format!("GPU Total: {:.2} ms", summary.total.latest_ms));
+                            ui.label(format!(
+                                "Total Mean/P50/P95/Max: {:.2}/{:.2}/{:.2}/{:.2} ms",
+                                summary.total.mean_ms,
+                                summary.total.p50_ms,
+                                summary.total.p95_ms,
+                                summary.total.max_ms
+                            ));
+                            ui.label(format!(
+                                "GPU-only capacity: {:.0} FPS",
+                                1000.0 / summary.total.mean_ms
+                            ));
+                        } else {
+                            ui.label("GPU timing: waiting for first sample");
+                        }
+                    } else {
+                        ui.label("GPU timing: unavailable (timestamp queries unsupported)");
+                    }
                     ui.add(egui::Slider::new(&mut self.samples_per_pixel, 1..=1024).text("Samples per pixel"));
                     ui.separator();
                     ui.heading("Material");
@@ -253,14 +276,7 @@ impl WgpuRenderer {
             &paint_jobs,
             &screen,
         );
-        let timestamps = state
-            .timing
-            .as_ref()
-            .map(|timing| wgpu::RenderPassTimestampWrites {
-                query_set: &timing.query_set,
-                beginning_of_pass_write_index: Some(0),
-                end_of_pass_write_index: Some(1),
-            });
+        let timestamps = state.timing.as_ref().map(|timing| &timing.query_set);
         state.raymarch.record(&mut encoder, &target, timestamps);
         {
             // The overlay must load, not clear, the completed scene attachment.
@@ -283,8 +299,12 @@ impl WgpuRenderer {
             state.egui_renderer.render(&mut pass, &paint_jobs, &screen);
         }
         if let Some(timing) = &state.timing {
-            encoder.resolve_query_set(&timing.query_set, 0..2, &timing.resolve, 0);
-            encoder.copy_buffer_to_buffer(&timing.resolve, 0, &timing.readback, 0, 16);
+            // Resolve only queries written by this mode. Every resolve starts at
+            // offset zero to satisfy QUERY_RESOLVE_BUFFER_ALIGNMENT.
+            let queries = if self.renderer == RendererMode::RestirDI { 0..4 } else { 2..4 };
+            let bytes = u64::from(queries.end - queries.start) * 8;
+            encoder.resolve_query_set(&timing.query_set, queries, &timing.resolve, 0);
+            encoder.copy_buffer_to_buffer(&timing.resolve, 0, &timing.readback, 0, bytes);
         }
         let submission = state.context.queue.submit(
             gui_commands
@@ -433,7 +453,38 @@ struct GpuTiming {
     sender: mpsc::SyncSender<std::result::Result<(), wgpu::BufferAsyncError>>,
     receiver: mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
     period_ns: f64,
-    samples_ms: [f64; GPU_TIMING_SAMPLE_COUNT],
+    history: GpuTimingHistory,
+}
+
+#[derive(Clone, Copy, Default)]
+struct GpuTimingSample {
+    total_ms: f64,
+    temporal_ms: Option<f64>,
+    draw_ms: f64,
+}
+
+impl GpuTimingSample {
+    /// Non-ReSTIR resolves compact queries 2/3 into the first two entries.
+    fn decode(timestamps: &[u64], renderer: RendererMode, period_ns: f64) -> Self {
+        let elapsed = |start: usize, end: usize| {
+            timestamps[end].wrapping_sub(timestamps[start]) as f64 * period_ns / 1_000_000.0
+        };
+        if renderer == RendererMode::RestirDI {
+            Self {
+                total_ms: elapsed(0, 3),
+                temporal_ms: Some(elapsed(0, 1)),
+                draw_ms: elapsed(2, 3),
+            }
+        } else {
+            let draw_ms = elapsed(0, 1);
+            Self { total_ms: draw_ms, temporal_ms: None, draw_ms }
+        }
+    }
+}
+
+struct GpuTimingHistory {
+    renderer: RendererMode,
+    samples: [GpuTimingSample; GPU_TIMING_SAMPLE_COUNT],
     next: usize,
     count: usize,
 }
@@ -446,22 +497,33 @@ struct GpuTimingSummary {
     max_ms: f64,
 }
 
+struct GpuPassTimingSummary {
+    latest_ms: f64,
+    mean_ms: f64,
+}
+
+struct GpuFrameTimingSummary {
+    total: GpuTimingSummary,
+    temporal: Option<GpuPassTimingSummary>,
+    draw: GpuPassTimingSummary,
+}
+
 impl GpuTiming {
     fn new(context: &GpuContext) -> Self {
         let query_set = context.device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("Voxelf draw timestamps"),
             ty: wgpu::QueryType::Timestamp,
-            count: 2,
+            count: 4,
         });
         let resolve = context.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Voxelf resolved timestamps"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let readback = context.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Voxelf timestamp readback"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -473,9 +535,7 @@ impl GpuTiming {
             sender,
             receiver,
             period_ns: f64::from(context.queue.get_timestamp_period()),
-            samples_ms: [0.0; GPU_TIMING_SAMPLE_COUNT],
-            next: 0,
-            count: 0,
+            history: GpuTimingHistory::new(),
         }
     }
 
@@ -483,40 +543,84 @@ impl GpuTiming {
         self.receiver
             .recv()
             .context("Timestamp mapping callback disconnected")??;
-        let mapped = self.readback.slice(..).get_mapped_range();
-        let start = u64::from_ne_bytes(mapped[0..8].try_into()?);
-        let end = u64::from_ne_bytes(mapped[8..16].try_into()?);
-        let elapsed_ms = end.wrapping_sub(start) as f64 * self.period_ns / 1_000_000.0;
+        let timestamp_count = if self.history.renderer == RendererMode::RestirDI { 4 } else { 2 };
+        let mapped = self.readback.slice(..timestamp_count as u64 * 8).get_mapped_range();
+        let mut timestamps = [0_u64; 4];
+        for (timestamp, bytes) in timestamps.iter_mut().zip(mapped.chunks_exact(8)) {
+            *timestamp = u64::from_ne_bytes(bytes.try_into()?);
+        }
+        let sample = GpuTimingSample::decode(
+            &timestamps[..timestamp_count],
+            self.history.renderer,
+            self.period_ns,
+        );
         drop(mapped);
         self.readback.unmap();
-        self.samples_ms[self.next] = elapsed_ms;
-        self.next = (self.next + 1) % GPU_TIMING_SAMPLE_COUNT;
-        self.count = (self.count + 1).min(GPU_TIMING_SAMPLE_COUNT);
+        self.history.push(sample);
         Ok(())
     }
+}
 
-    fn summary(&self) -> Option<GpuTimingSummary> {
+impl GpuTimingHistory {
+    fn new() -> Self {
+        Self {
+            renderer: RendererMode::Reference,
+            samples: [GpuTimingSample::default(); GPU_TIMING_SAMPLE_COUNT],
+            next: 0,
+            count: 0,
+        }
+    }
+
+    fn set_renderer(&mut self, renderer: RendererMode) {
+        if renderer != self.renderer {
+            self.renderer = renderer;
+            self.next = 0;
+            self.count = 0;
+        }
+    }
+
+    fn push(&mut self, sample: GpuTimingSample) {
+        self.samples[self.next] = sample;
+        self.next = (self.next + 1) % GPU_TIMING_SAMPLE_COUNT;
+        self.count = (self.count + 1).min(GPU_TIMING_SAMPLE_COUNT);
+    }
+
+    fn summary(&self) -> Option<GpuFrameTimingSummary> {
         if self.count == 0 {
             return None;
         }
         let mut sorted = [0.0; GPU_TIMING_SAMPLE_COUNT];
-        sorted[..self.count].copy_from_slice(&self.samples_ms[..self.count]);
+        for (value, sample) in sorted.iter_mut().zip(&self.samples[..self.count]) {
+            *value = sample.total_ms;
+        }
         let sorted = &mut sorted[..self.count];
         sorted.sort_unstable_by(f64::total_cmp);
-        Some(GpuTimingSummary {
-            latest_ms: self.samples_ms
-                [(self.next + GPU_TIMING_SAMPLE_COUNT - 1) % GPU_TIMING_SAMPLE_COUNT],
-            mean_ms: sorted.iter().sum::<f64>() / self.count as f64,
-            p50_ms: sorted[(self.count - 1) * 50 / 100],
-            p95_ms: sorted[(self.count - 1) * 95 / 100],
-            max_ms: sorted[self.count - 1],
+        let latest = self.samples[(self.next + GPU_TIMING_SAMPLE_COUNT - 1) % GPU_TIMING_SAMPLE_COUNT];
+        let samples = &self.samples[..self.count];
+        Some(GpuFrameTimingSummary {
+            total: GpuTimingSummary {
+                latest_ms: latest.total_ms,
+                mean_ms: sorted.iter().sum::<f64>() / self.count as f64,
+                p50_ms: sorted[(self.count - 1) * 50 / 100],
+                p95_ms: sorted[(self.count - 1) * 95 / 100],
+                max_ms: sorted[self.count - 1],
+            },
+            temporal: latest.temporal_ms.map(|latest_ms| GpuPassTimingSummary {
+                latest_ms,
+                mean_ms: samples.iter().filter_map(|sample| sample.temporal_ms).sum::<f64>()
+                    / self.count as f64,
+            }),
+            draw: GpuPassTimingSummary {
+                latest_ms: latest.draw_ms,
+                mean_ms: samples.iter().map(|sample| sample.draw_ms).sum::<f64>() / self.count as f64,
+            },
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Material;
+    use super::{GpuTimingHistory, GpuTimingSample, Material, RendererMode, GPU_TIMING_SAMPLE_COUNT};
 
     #[test]
     fn material_albedo_is_converted_from_srgb_to_linear() {
@@ -528,5 +632,51 @@ mod tests {
         assert_eq!(linear[0], 0.0);
         assert!((linear[1] - 0.215_86).abs() < 0.000_1);
         assert_eq!(linear[2], 1.0);
+    }
+
+    #[test]
+    fn restir_total_includes_gap_between_passes() {
+        let sample = GpuTimingSample::decode(&[10, 30, 40, 70], RendererMode::RestirDI, 1_000_000.0);
+        assert_eq!(sample.temporal_ms, Some(20.0));
+        assert_eq!(sample.draw_ms, 30.0);
+        assert_eq!(sample.total_ms, 60.0);
+    }
+
+    #[test]
+    fn single_draw_decodes_only_current_queries_and_handles_counter_wrap() {
+        for renderer in [RendererMode::Reference, RendererMode::Albedo] {
+            let sample = GpuTimingSample::decode(&[u64::MAX - 4, 5], renderer, 1_000_000.0);
+            assert_eq!(sample.temporal_ms, None);
+            assert_eq!(sample.draw_ms, 10.0);
+            assert_eq!(sample.total_ms, sample.draw_ms);
+        }
+    }
+
+    #[test]
+    fn timing_history_resets_between_modes_and_stays_bounded() {
+        let mut history = GpuTimingHistory::new();
+        history.set_renderer(RendererMode::RestirDI);
+        history.push(GpuTimingSample::decode(
+            &[0, 20, 30, 60],
+            RendererMode::RestirDI,
+            1_000_000.0,
+        ));
+        history.set_renderer(RendererMode::RestirDI);
+        assert!(history.summary().unwrap().temporal.is_some());
+        history.set_renderer(RendererMode::Reference);
+        assert!(history.summary().is_none());
+        history.push(GpuTimingSample::decode(&[0, 10], RendererMode::Reference, 1_000_000.0));
+        for _ in 0..GPU_TIMING_SAMPLE_COUNT {
+            history.push(GpuTimingSample::decode(&[0, 2], RendererMode::Reference, 1_000_000.0));
+        }
+        let summary = history.summary().unwrap();
+        assert_eq!(history.count, GPU_TIMING_SAMPLE_COUNT);
+        assert!(summary.temporal.is_none());
+        assert_eq!(summary.total.mean_ms, 2.0);
+        assert_eq!(summary.draw.mean_ms, 2.0);
+        history.set_renderer(RendererMode::Albedo);
+        assert!(history.summary().is_none());
+        history.set_renderer(RendererMode::RestirDI);
+        assert!(history.summary().is_none());
     }
 }

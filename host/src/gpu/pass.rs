@@ -392,7 +392,7 @@ impl RaymarchPass {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
-        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        timestamps: Option<&wgpu::QuerySet>,
     ) {
         let history = self.history.as_ref().expect("Cannot draw a zero-sized reservoir extent");
         let restir = self.renderer == shader::RendererMode::RestirDI;
@@ -408,10 +408,10 @@ impl RaymarchPass {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: timestamps.as_ref().map(|writes| wgpu::RenderPassTimestampWrites {
-                    query_set: writes.query_set,
-                    beginning_of_pass_write_index: writes.beginning_of_pass_write_index,
-                    end_of_pass_write_index: None,
+                timestamp_writes: timestamps.map(|query_set| wgpu::RenderPassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
                 }),
                 occlusion_query_set: None,
             });
@@ -424,7 +424,7 @@ impl RaymarchPass {
         // Ending the temporal render pass makes all reservoir writes visible to
         // the spatial pass through wgpu's storage-buffer hazard tracking.
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Raymarch spatial and display"),
+            label: Some(if restir { "ReSTIR spatial and display" } else { "Raymarch draw" }),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 resolve_target: None,
@@ -434,11 +434,10 @@ impl RaymarchPass {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: timestamps.map(|mut writes| {
-                if restir {
-                    writes.beginning_of_pass_write_index = None;
-                }
-                writes
+            timestamp_writes: timestamps.map(|query_set| wgpu::RenderPassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index: Some(2),
+                end_of_pass_write_index: Some(3),
             }),
             occlusion_query_set: None,
         });

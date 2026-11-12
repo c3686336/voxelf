@@ -6,7 +6,7 @@ use crate::{CameraData, Hit, RenderParams, SvodagView, integrator};
 use crate::motion::MotionVector;
 use crate::integrator::{ReusePixel, SurfaceData, environment_radiance};
 use crate::reservoir::{
-    LightSample, Reservoir, ReservoirBuilder, TargetEvaluator,
+    LightSample, Reservoir, ReservoirBuilder, TargetEvaluation, TargetEvaluator,
     pairwise_canonical, pairwise_neighbor,
 };
 use crate::rng;
@@ -29,7 +29,7 @@ pub fn temporal(
 ) -> Reservoir {
     let canonical = integrator::initial_reservoir(hit, view, pixel, constants, environment, sampler);
     let surface = SurfaceData::new(hit, view, constants);
-    if surface.valid == 0 {
+    if !surface.is_reusable() {
         return canonical;
     }
     let extent = UVec2::new(camera.viewport.y as u32, camera.viewport.z as u32);
@@ -42,7 +42,7 @@ pub fn temporal(
     }
     let source = &previous_pixels[index];
     let normal_diff = Vec3::from_array(source.surface.normal).dot(Vec3::from_array(surface.normal));
-    if normal_diff > 0.9 || source.surface.valid == 0 || source.reservoir.m == 0 {
+    if normal_diff > 0.9 || !source.surface.is_reusable() || source.reservoir.m == 0 {
         return canonical;
     }
 
@@ -59,26 +59,26 @@ pub fn temporal(
         LightSample::None => Vec3::ZERO,
     };
     // Source caches remain source evaluations. Only the two cross-targets are new.
-    let canonical_at_previous = target.evaluate(previous.sample(), previous_incoming).p_hat();
+    let previous_evaluation = target.evaluate(previous.sample(), previous_incoming);
     let previous_at_canonical = source_target.evaluate(canonical.sample(), canonical_incoming).p_hat();
     let (candidate, canonical_correction) = pairwise_neighbor(
-        previous, canonical, canonical_at_previous, previous_at_canonical, previous.m,
+        previous, canonical, previous_evaluation.p_hat(), previous_at_canonical, previous.m,
     );
     let mut builder = ReservoirBuilder::new();
-    builder.merge(
+    let mut selected = TargetEvaluation::ZERO;
+    if builder.merge(
         candidate,
         rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::TemporalReuse, 0)),
-    );
-    builder.merge(
+    ) {
+        selected = previous_evaluation;
+    }
+    if builder.merge(
         pairwise_canonical(canonical, previous.m, canonical_correction),
         rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::TemporalReuse, 1)),
-    );
-    let incoming = if builder.sample == previous.sample() {
-        previous_incoming
-    } else {
-        canonical_incoming
-    };
-    builder.finalize_mis(target.evaluate(builder.sample, incoming))
+    ) {
+        selected = target.evaluate(canonical.sample(), canonical_incoming);
+    }
+    builder.finalize_mis(selected)
 }
 
 /// Streams distinct source neighbors once, then merges the canonical source once.
@@ -99,7 +99,7 @@ pub fn spatial(
     let current_index = (pixel.y * extent.x + pixel.x) as usize;
     let current = &temporal_pixels[current_index];
     let canonical = current.reservoir;
-    if current.surface.valid == 0 {
+    if !current.surface.is_reusable() {
         return canonical;
     }
     // Confidence Cn must be known before streaming any neighbor MIS term.
@@ -116,6 +116,7 @@ pub fn spatial(
         LightSample::None => Vec3::ZERO,
     };
     let mut builder = ReservoirBuilder::new();
+    let mut selected = TargetEvaluation::ZERO;
     let mut canonical_correction = 0.0;
     for neighbor_index in 0..count {
         let source = &temporal_pixels[indices[neighbor_index] as usize];
@@ -124,30 +125,30 @@ pub fn spatial(
             LightSample::Environment(light) => environment_radiance(environment, sampler, light),
             LightSample::None => Vec3::ZERO,
         };
-        let canonical_at_neighbor = target.evaluate(neighbor.sample(), neighbor_incoming).p_hat();
+        let neighbor_evaluation = target.evaluate(neighbor.sample(), neighbor_incoming);
         let neighbor_at_canonical = source.surface.shading_point()
             .evaluate(canonical.sample(), canonical_incoming).p_hat();
         let (candidate, correction) = pairwise_neighbor(
-            neighbor, canonical, canonical_at_neighbor, neighbor_at_canonical, neighbor_m,
+            neighbor, canonical, neighbor_evaluation.p_hat(), neighbor_at_canonical, neighbor_m,
         );
         canonical_correction += correction;
-        builder.merge(
+        if builder.merge(
             candidate,
             rng::sample(
                 pixel, constants.seed,
                 rng::merge_counter(rng::RngStream::SpatialMergingNeighbor, neighbor_index as u32),
             ),
-        );
+        ) {
+            selected = neighbor_evaluation;
+        }
     }
-    builder.merge(
+    if builder.merge(
         pairwise_canonical(canonical, neighbor_m, canonical_correction),
         rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::SpatialMergingCannonical, 0)),
-    );
-    let incoming = match builder.sample {
-        LightSample::Environment(light) => environment_radiance(environment, sampler, light),
-        LightSample::None => Vec3::ZERO,
-    };
-    builder.finalize_mis(target.evaluate(builder.sample, incoming))
+    ) {
+        selected = target.evaluate(canonical.sample(), canonical_incoming);
+    }
+    builder.finalize_mis(selected)
 }
 
 fn spatial_neighbor_index(position: Vec2, extent: UVec2) -> Option<usize> {
@@ -181,7 +182,7 @@ fn spatial_neighbor_indices(
             continue;
         }
         let source = &pixels[index];
-        if source.surface.valid == 0 || source.reservoir.m == 0 {
+        if !source.surface.is_reusable() || source.reservoir.m == 0 {
             continue;
         }
         let mut duplicate = false;

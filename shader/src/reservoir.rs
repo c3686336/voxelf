@@ -58,18 +58,23 @@ impl ReservoirBuilder {
         }
     }
 
-    pub fn update(&mut self, sample: LightSample, w: f32, thres: f32) {
-        self.merge(ShiftedReservoir { sample, w, m: 1 }, thres);
+    /// Returns whether this incoming candidate was selected, even for an unchanged sample.
+    pub fn update(&mut self, sample: LightSample, w: f32, thres: f32) -> bool {
+        self.merge(ShiftedReservoir { sample, w, m: 1 }, thres)
     }
 
-    pub fn merge(&mut self, shifted: ShiftedReservoir, thres: f32) {
+    /// Returns whether the incoming positive mass replaced the selected candidate.
+    pub fn merge(&mut self, shifted: ShiftedReservoir, thres: f32) -> bool {
+        let mut selected = false;
         if shifted.m > 0 && shifted.w > 0.0 {
             if thres * (self.w_total + shifted.w) < shifted.w {
                 self.sample = shifted.sample;
+                selected = true;
             }
             self.w_total += shifted.w;
         }
         self.m += shifted.m;
+        selected
     }
 
     /// Finalizes initial RIS using the selected sample's target evaluation.
@@ -102,12 +107,11 @@ pub struct Reservoir {
     pub w: f32,
     pub m: u32,
     pub sample_kind: u32,
-    pub padding: u32,
     /// Selected target density at this reservoir's source shading point.
     pub p_hat: f32,
 }
 
-const _: [(); 32] = [(); core::mem::size_of::<Reservoir>()];
+const _: [(); 28] = [(); core::mem::size_of::<Reservoir>()];
 
 impl Reservoir {
     pub const EMPTY: Self = Self {
@@ -115,7 +119,6 @@ impl Reservoir {
         w: 0.0,
         m: 0,
         sample_kind: 0,
-        padding: 0,
         p_hat: 0.0,
     };
 
@@ -129,7 +132,6 @@ impl Reservoir {
             w,
             m,
             sample_kind,
-            padding: 0,
             p_hat: 0.0,
         }
     }
@@ -257,6 +259,98 @@ mod tests {
         let mut reservoir = Reservoir::from_sample(sample, w, m);
         reservoir.p_hat = p_hat;
         reservoir
+    }
+
+    #[test]
+    fn cached_ris_target_tracks_retention_replacement_and_same_direction_selection() {
+        let x = LightSample::Environment(Vec3::X);
+        let y = LightSample::Environment(Vec3::Y);
+        let red_green = Vec3::new(1.0, 2.0, 0.0);
+        let green = Vec3::new(0.0, 4.0, 0.0);
+        let blue = Vec3::new(0.0, 0.0, 8.0);
+        let mut builder = ReservoirBuilder::new();
+        let mut selected = TargetEvaluation::ZERO;
+        // A rejected positive candidate must not change the cache, a zero-weight
+        // candidate must still count, and selecting the same direction must
+        // refresh its evaluation rather than comparing sample identities.
+        for (index, (sample, contribution, pdf, coin, expected_sample, expected_rgb, total)) in [
+            (x, red_green, 0.0, 0.0, LightSample::None, Vec3::ZERO, 0.0),
+            (x, red_green, 0.25, 0.0, x, red_green, 12.0),
+            (y, green, 0.5, 0.9, x, red_green, 20.0),
+            (y, green, 0.0, 0.0, x, red_green, 20.0),
+            (y, green, 0.5, 0.0, y, green, 28.0),
+            (y, blue, 0.5, 0.0, y, blue, 44.0),
+        ].into_iter().enumerate() {
+            let evaluation = TargetEvaluation { contribution };
+            if builder.update(sample, evaluation.candidate_weight(pdf), coin) {
+                selected = evaluation;
+            }
+            let result = builder.finalize(selected);
+            let m = (index + 1) as u32;
+            let p_hat = expected_rgb.element_sum();
+            let expected_w = if p_hat > 0.0 { total / (m as f32 * p_hat) } else { 0.0 };
+            assert_eq!(result.sample(), expected_sample);
+            assert_eq!(result.m, m);
+            assert_close(builder.w_total, total);
+            assert_close(result.p_hat, p_hat);
+            assert_close(result.w, expected_w);
+            assert_rgb_close(selected.contribution, expected_rgb);
+            assert_rgb_close(selected.contribution * result.w, expected_rgb * expected_w);
+        }
+    }
+
+    #[test]
+    fn cached_pairwise_target_normalizes_both_selection_branches_after_zero_mass_merges() {
+        let target = DirectionalTarget {
+            x: Vec3::new(2.0, 1.0, 0.0),
+            y: Vec3::new(0.0, 2.0, 5.0),
+        };
+        let neighbor_target = DirectionalTarget {
+            x: Vec3::new(0.0, 0.0, 11.0),
+            y: Vec3::new(1.0, 4.0, 0.0),
+        };
+        let canonical = source(LightSample::Environment(Vec3::X), 2.0, 2, 3.0);
+        let neighbor = source(LightSample::Environment(Vec3::Y), 4.0, 3, 5.0);
+        let neighbor_evaluation = target.evaluate(neighbor.sample(), Vec3::ONE);
+        let (neighbor_mass, correction) = pairwise_neighbor(
+            neighbor, canonical, neighbor_evaluation.p_hat(),
+            neighbor_target.evaluate(canonical.sample(), Vec3::ONE).p_hat(), neighbor.m,
+        );
+        let canonical_mass = pairwise_canonical(canonical, neighbor.m, correction);
+        let expected_total = 252.0 / 29.0 + 192.0 / 65.0;
+        for (coin, expected_sample, expected_rgb) in [
+            (0.0, canonical.sample(), target.x),
+            (1.0, neighbor.sample(), target.y),
+        ] {
+            let mut builder = ReservoirBuilder::new();
+            let mut selected = TargetEvaluation::ZERO;
+            if builder.merge(neighbor_mass, 0.0) {
+                selected = neighbor_evaluation;
+            }
+            if builder.merge(canonical_mass, coin) {
+                selected = target.evaluate(canonical.sample(), Vec3::ONE);
+            }
+            // Neither zero mass with nonzero confidence nor positive weight
+            // with zero confidence can replace the selected evaluation.
+            for ignored in [
+                ShiftedReservoir { sample: canonical.sample(), w: 0.0, m: 6 },
+                ShiftedReservoir { sample: canonical.sample(), w: 999.0, m: 0 },
+            ] {
+                if builder.merge(ignored, 0.0) {
+                    selected = TargetEvaluation { contribution: Vec3::splat(999.0) };
+                }
+            }
+            let result = builder.finalize_mis(selected);
+            let expected_w = expected_total / expected_rgb.element_sum();
+            assert_eq!(result.sample(), expected_sample);
+            assert_eq!(result.m, 11);
+            assert_close(builder.w_total, expected_total);
+            assert_close(result.p_hat, expected_rgb.element_sum());
+            assert_close(result.w, expected_w);
+            assert_rgb_close(selected.contribution, target.evaluate(result.sample(), Vec3::ONE).contribution);
+            assert_rgb_close(selected.contribution * result.w, expected_rgb * expected_w);
+            assert_close(result.w * result.p_hat, expected_total);
+        }
     }
 
     #[test]

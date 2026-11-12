@@ -181,6 +181,8 @@ pub struct Hit {
     pub found: bool,
     pub position: Vec3,
     pub normal: Vec3,
+    /// Ray parameter used to construct position: origin + direction * distance.
+    pub distance: f32,
 }
 
 impl Hit {
@@ -189,6 +191,7 @@ impl Hit {
             found: false,
             position: Vec3::ZERO,
             normal: Vec3::ZERO,
+            distance: 0.0,
         }
     }
 }
@@ -222,6 +225,7 @@ fn cube_hit(origin: Vec3, direction: Vec3, min: Vec3, size: f32) -> Hit {
         found: true,
         position: origin + direction * t,
         normal,
+        distance: t,
     }
 }
 
@@ -233,6 +237,13 @@ pub fn raymarch(
     root_ref: SvoIndex,
 ) -> bool {
     trace(origin, direction, max_depth, svodag, root_ref).found
+}
+
+// The traversal mirrors each axis so its inverse direction is negative.
+fn root_interval(origin: Vec3, inverse: Vec3) -> Vec2 {
+    let t1 = (Vec3::ONE - origin) * inverse;
+    let t2 = (2.0 * Vec3::ONE - origin) * inverse;
+    vec2(t2.max_element(), t1.min_element())
 }
 
 pub fn trace(
@@ -260,11 +271,9 @@ pub fn trace(
     }
     let origin = origin;
 
-    let t1 = (Vec3::ONE - origin) * dir_inv;
-    let t2 = (2.0 * Vec3::ONE - origin) * dir_inv;
-
-    let mut tmin = t2.max_element(); // Because of the mirroring
-    let tmax = t1.min_element(); // Because of the mirroring
+    let bounds = root_interval(origin, dir_inv);
+    let mut tmin = bounds.x;
+    let tmax = bounds.y;
 
     if tmax <= 0.0 || tmin > tmax {
         return Hit::miss();
@@ -421,13 +430,7 @@ pub fn main_vs(
     *uv_output = uv;
 }
 
-fn primary_hit(
-    uv: Vec2,
-    camera: &CameraData,
-    constants: &RenderParams,
-    svodag: SvodagView,
-) -> (Hit, Vec3) {
-    let camera_origin = vec4_to_vec3(camera.origin);
+fn primary_direction(uv: Vec2, camera: &CameraData) -> Vec3 {
     let camera_direction = vec4_to_vec3(camera.direction);
     let camera_up = vec4_to_vec3(camera.up);
     let camera_right = vec4_to_vec3(camera.right);
@@ -438,7 +441,17 @@ fn primary_hit(
     let film_point: Vec3 = camera_direction * film_distance
         + x.x * camera_right * film_width
         + x.y * camera_up * film_height;
-    let ray_direction = film_point.normalize();
+    film_point.normalize()
+}
+
+fn primary_hit(
+    uv: Vec2,
+    camera: &CameraData,
+    constants: &RenderParams,
+    svodag: SvodagView,
+) -> (Hit, Vec3) {
+    let camera_origin = vec4_to_vec3(camera.origin);
+    let ray_direction = primary_direction(uv, camera);
     let hit = trace(
         camera_origin,
         ray_direction,
@@ -466,15 +479,20 @@ pub fn main_fs_temporal(
     let previous_camera = camera[1];
     let camera = camera[0];
     let pixel = uvec2(frag_coord.x as u32, frag_coord.y as u32);
-    let (hit, ray_direction) = primary_hit(uv, &camera, constants, svodag);
-    let reuse_pixel = if hit.found && constants.renderer == RendererMode::RestirDI {
-        let motion = motion::camera_motion(hit.position, vec2(frag_coord.x, frag_coord.y), &camera, &previous_camera);
-        let reservoir = kernels::temporal(
-            hit, -ray_direction, pixel, motion, &camera, constants, svodag,
-            environment, environment_sampler, previous_reservoirs,
-        );
+    let reuse_pixel = if constants.renderer == RendererMode::RestirDI {
+        let (hit, ray_direction) = primary_hit(uv, &camera, constants, svodag);
+        let reservoir = if hit.found {
+            let motion = motion::camera_motion(hit.position, vec2(frag_coord.x, frag_coord.y), &camera, &previous_camera);
+            kernels::temporal(
+                hit, -ray_direction, pixel, motion, &camera, constants, svodag,
+                environment, environment_sampler, previous_reservoirs,
+            )
+        } else {
+            reservoir::Reservoir::EMPTY
+        };
         ReusePixel {
             reservoir,
+            distance: hit.distance,
             surface: SurfaceData::new(hit, -ray_direction, constants),
         }
     } else {
@@ -499,13 +517,41 @@ pub fn main_fs(
     #[spirv(storage_buffer, descriptor_set = 1, binding = 3)] current_reservoirs: &mut [ReusePixel],
 ) {
     let svodag = SvodagView::from_slice(svodag_buffer);
-    let previous_camera = camera[1];
     let camera = camera[0];
 
-    let (hit, ray_direction) = primary_hit(uv, &camera, constants, svodag);
     let pixel = uvec2(frag_coord.x as u32, frag_coord.y as u32);
-
+    let pixel_index = pixel.y * camera.viewport.y as u32 + pixel.x;
     let mut reuse_pixel = ReusePixel::EMPTY;
+    let hit;
+    let ray_direction;
+    if constants.renderer == RendererMode::RestirDI {
+        ray_direction = primary_direction(uv, &camera);
+        let origin = vec4_to_vec3(camera.origin);
+        let mirrored_origin = Vec3::select(
+            ray_direction.cmpgt(Vec3::ZERO),
+            Vec3::splat(3.0) - origin,
+            origin,
+        );
+        let inverse = (-ray_direction.abs().clamp(Vec3::splat(f32::EPSILON), Vec3::MAX)).recip();
+        let bounds = root_interval(mirrored_origin, inverse);
+        // Obvious sky must not fetch a strided reuse packet.
+        if !(bounds.y <= 0.0 || bounds.x > bounds.y) {
+            let cached = &temporal_reservoirs[pixel_index as usize];
+            if cached.surface.found() {
+                hit = cached.surface.hit(origin, cached.distance);
+                reuse_pixel.surface = cached.surface;
+                reuse_pixel.distance = cached.distance;
+            } else {
+                hit = Hit::miss();
+            }
+        } else {
+            hit = Hit::miss();
+        }
+    } else {
+        let (traced_hit, traced_direction) = primary_hit(uv, &camera, constants, svodag);
+        hit = traced_hit;
+        ray_direction = traced_direction;
+    }
     let radiance = if hit.found {
         match constants.renderer {
             RendererMode::Reference => integrator::reference(
@@ -513,15 +559,11 @@ pub fn main_fs(
             ),
             RendererMode::Albedo => vec3(constants.albedo_r, constants.albedo_g, constants.albedo_b),
             RendererMode::RestirDI => {
-                let motion = motion::camera_motion(hit.position, vec2(frag_coord.x, frag_coord.y), &camera, &previous_camera);
                 let reservoir = kernels::spatial(
-                    hit, -ray_direction, pixel, motion, &camera, constants, svodag,
+                    hit, -ray_direction, pixel, motion::MotionVector::INVALID, &camera, constants, svodag,
                     environment, environment_sampler, temporal_reservoirs,
                 );
-                reuse_pixel = ReusePixel {
-                    reservoir,
-                    surface: SurfaceData::new(hit, -ray_direction, constants),
-                };
+                reuse_pixel.reservoir = reservoir;
                 integrator::shade_reservoir(
                     hit, -ray_direction, constants, svodag, environment,
                     environment_sampler, reservoir,
@@ -531,7 +573,6 @@ pub fn main_fs(
     } else {
         integrator::environment_radiance(environment, environment_sampler, ray_direction)
     };
-    let pixel_index = pixel.y * camera.viewport.y as u32 + pixel.x;
     current_reservoirs[pixel_index as usize] = reuse_pixel;
     if constants.linear_output != 0 {
         *output = vec4(radiance.x, radiance.y, radiance.z, 1.0);

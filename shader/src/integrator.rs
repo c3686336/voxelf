@@ -17,29 +17,35 @@ pub struct SurfaceData {
     pub view: [f32; 3],
     pub roughness: f32,
     pub albedo: [f32; 3],
-    pub valid: u32,
+    pub flags: u32,
 }
 
 const _: [(); 48] = [(); core::mem::size_of::<SurfaceData>()];
 
 impl SurfaceData {
+    const FOUND: u32 = 1;
+    const REUSABLE: u32 = 2;
+
     pub const EMPTY: Self = Self {
         normal: [0.0; 3],
         metallic: 0.0,
         view: [0.0; 3],
         roughness: 0.0,
         albedo: [0.0; 3],
-        valid: 0,
+        flags: 0,
     };
 
     pub fn new(hit: Hit, view: Vec3, constants: &RenderParams) -> Self {
+        if !hit.found {
+            return Self::EMPTY;
+        }
         Self {
             normal: hit.normal.to_array(),
             metallic: constants.metallic,
             view: view.to_array(),
             roughness: constants.roughness,
             albedo: [constants.albedo_r, constants.albedo_g, constants.albedo_b],
-            valid: (hit.found && hit.normal.dot(view) > 0.0) as u32,
+            flags: Self::FOUND | if hit.normal.dot(view) > 0.0 { Self::REUSABLE } else { 0 },
         }
     }
 
@@ -52,12 +58,34 @@ impl SurfaceData {
             self.roughness,
         )
     }
+
+    pub fn found(&self) -> bool {
+        self.flags & Self::FOUND != 0
+    }
+
+    pub fn is_reusable(&self) -> bool {
+        self.flags & Self::REUSABLE != 0
+    }
+
+    pub fn hit(&self, origin: Vec3, distance: f32) -> Hit {
+        if !self.found() {
+            return Hit::miss();
+        }
+        Hit {
+            found: true,
+            position: origin - Vec3::from_array(self.view) * distance,
+            normal: Vec3::from_array(self.normal),
+            distance,
+        }
+    }
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ReusePixel {
     pub reservoir: Reservoir,
+    // Reclaims reservoir padding and keeps surface rows 16-byte aligned.
+    pub distance: f32,
     pub surface: SurfaceData,
 }
 
@@ -66,6 +94,7 @@ const _: [(); 80] = [(); core::mem::size_of::<ReusePixel>()];
 impl ReusePixel {
     pub const EMPTY: Self = Self {
         reservoir: Reservoir::EMPTY,
+        distance: 0.0,
         surface: SurfaceData::EMPTY,
     };
 }
@@ -200,6 +229,7 @@ pub fn initial_reservoir(
     );
     let samples = constants.samples_per_pixel.max(1);
     let mut reservoir_builder = ReservoirBuilder::new();
+    let mut selected = TargetEvaluation::ZERO;
     for sample_index in 0..samples {
         let u = rng::sample_2d(pixel, constants.seed, rng::merge_counter(rng::RngStream::SamplePicking, sample_index));
         let (light, pdf) = sample_hemisphere(hit.normal, u);
@@ -207,14 +237,12 @@ pub fn initial_reservoir(
         let coin = rng::sample(pixel, constants.seed, rng::merge_counter(rng::RngStream::SampleMerging, sample_index));
         let sample = LightSample::Environment(light);
         let incoming = environment_radiance(environment, sampler, light);
-        reservoir_builder.update(sample, target.evaluate(sample, incoming).candidate_weight(pdf), coin);
+        let evaluation = target.evaluate(sample, incoming);
+        if reservoir_builder.update(sample, evaluation.candidate_weight(pdf), coin) {
+            selected = evaluation;
+        }
     }
 
-    let incoming = match reservoir_builder.sample {
-        LightSample::Environment(light) => environment_radiance(environment, sampler, light),
-        LightSample::None => Vec3::ZERO,
-    };
-    let selected = target.evaluate(reservoir_builder.sample, incoming);
     reservoir_builder.finalize(selected)
 }
 
@@ -297,7 +325,7 @@ mod tests {
 
     #[test]
     fn stored_surface_preserves_historical_view_and_material() {
-        let hit = Hit { found: true, position: Vec3::ZERO, normal: Vec3::Y };
+        let hit = Hit { found: true, position: Vec3::ZERO, normal: Vec3::Y, distance: 0.0 };
         let historical_view = vec3(0.6, 0.8, 0.0);
         let mut constants = RenderParams::new(
             8, crate::SvoIndex(0), [0.8, 0.3, 0.1], 0.7, 0.25,
@@ -319,7 +347,7 @@ mod tests {
         let current = SurfaceData::new(hit, Vec3::Y, &constants)
             .shading_point().evaluate_environment(direction, incoming);
 
-        assert_eq!(surface.valid, 1);
+        assert!(surface.is_reusable());
         assert!((restored.contribution - expected.contribution).abs().max_element() < 1.0e-6);
         assert!((restored.contribution - current.contribution).abs().max_element() > 1.0e-3);
     }
